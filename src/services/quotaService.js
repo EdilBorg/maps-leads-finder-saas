@@ -303,6 +303,8 @@ async function commitProviderMetrics(userId, searchId, providerCode, reservation
     return { ok: true, pendingRemote: true };
   }
 
+  const actualCostMicroUsd = metrics && metrics.costMicroUsd != null ? Number(metrics.costMicroUsd) : null;
+
   const result = await providerUsageService.commit({
     userId,
     providerCode,
@@ -315,6 +317,7 @@ async function commitProviderMetrics(userId, searchId, providerCode, reservation
     includeFixedCost: reservation.includeFixedCost != null
       ? reservation.includeFixedCost
       : (providerCode === 'apify'),
+    actualCostMicroUsd,
     searchId,
     idempotencyKey: `commit:${userId}:${searchId}:${providerCode}`,
     pendingRemote: false,

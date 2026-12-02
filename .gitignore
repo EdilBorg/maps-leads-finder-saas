@@ -49,3 +49,15 @@ test-results/
 *.pem
 *.key
 credentials.json
+
+# Local credentials and secrets
+serviceAccountKey.json
+serviceAccountKey.*.json
+.env
+.env.*
+!.env.example
+
+# Local archives and backups
+*.zip
+*.bak
+*.backup

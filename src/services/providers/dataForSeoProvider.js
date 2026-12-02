@@ -333,6 +333,7 @@ async function pollUntilReady(taskId, signal, opts = {}) {
   throw err;
 }
 
+
 /**
  * Main search entry. Supports:
  * - criteria.existingTaskId: skip POST, only poll/get (recovery path)
@@ -344,12 +345,11 @@ async function search(criteria, signalOrOpts) {
   const signal = resolveSignal(signalOrOpts);
   const onRemoteStarted = resolveOnRemoteStarted(signalOrOpts);
   const depth = normalizeDepth(criteria.limit);
+  let postedCost = null;
 
   try {
     let taskId = criteria.existingTaskId ? String(criteria.existingTaskId) : null;
     let posted = false;
-    // Cost from the successful POST call — accessible in all paths where it was obtained
-    let postedCost = null;
 
     if (!taskId) {
       const payload = buildTaskPayload({ ...criteria, limit: depth });

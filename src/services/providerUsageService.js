@@ -171,7 +171,7 @@ async function reserve({
 async function commit({
   userId, providerCode, periodStart,
   reservedResults, reservedCostMicroUsd, reservedApiCalls = 0,
-  actualResults, actualApiCalls = 0, includeFixedCost = false,
+  actualResults, actualApiCalls = 0, includeFixedCost = false, actualCostMicroUsd = null,
   searchId = null, idempotencyKey = null, client: externalClient,
   pendingRemote = false,
   // Immutable pricing snapshot from the reserve event — must be used when present
@@ -210,7 +210,7 @@ async function commit({
       pricingVersion = pricing.pricingVersion;
     }
 
-    const actualCost = BigInt(actualResults) * unitCost
+    const actualCost = (actualCostMicroUsd != null) ? BigInt(actualCostMicroUsd) : (BigInt(actualResults) * unitCost)
       + (includeFixedCost ? fixedCost : 0n);
     const reservedCost = toBigIntSafe(reservedCostMicroUsd);
 

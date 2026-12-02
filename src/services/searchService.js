@@ -320,14 +320,16 @@ async function startSearch(opts) {
   }
 
   const controller = new AbortController();
-  activeRuns.set(String(searchId), {
+  const runEntry = {
     controller, userId: opts.userId, holdToken,
     quotaMode: auth.mode, providers: auth.providers || [],
+    engineResult: null,
     leadQuotaReserved: auth.leadHold && auth.leadHold.reserved != null
       ? auth.leadHold.reserved
       : (auth.limit != null ? auth.limit : null),
     globalTomTomReserve: auth.globalTomTom || null,
-  });
+  };
+  activeRuns.set(String(searchId), runEntry);
 
   const allowedProviders = (auth.providers || []).filter((p) => p.allowed).map((p) => p.code);
   const effectiveLimit = auth.mode === 'trial'
@@ -354,6 +356,7 @@ async function startSearch(opts) {
         ? auth.leadHold.reserved
         : (auth.limit != null ? auth.limit : null),
       globalTomTomReserve: auth.globalTomTom || null,
+      _activeRun: runEntry,
     }).catch((err) => {
       console.error('[search-job]', searchId, err && err.message ? err.message : err);
     });
@@ -454,6 +457,8 @@ async function runSearchJob(ctx) {
         },
       }
     );
+    // Persist engineResult for potential recovery by cancelSearch
+    if (ctx._activeRun) ctx._activeRun.engineResult = engineResult;
   } catch (err) {
     stopRenewal();
     activeRuns.delete(String(ctx.searchId));
@@ -554,6 +559,23 @@ async function runSearchJob(ctx) {
       [ctx.searchId, ctx.userId]
     );
     if (!st.rows[0] || st.rows[0].status === 'cancelled') {
+      // Commit global TomTom quota for trial mode even on early cancel return
+      if (ctx.quotaMode === 'trial' && ctx.globalTomTomReserve && ctx.globalTomTomReserve.periodStart && engineResult) {
+        const metricsByProvider = {};
+        if (engineResult._providers) {
+          for (const p of engineResult._providers) {
+            metricsByProvider[p.code] = p.metrics || { rawCount: p.count || 0, apiCalls: 0, geocodeCalls: 0 };
+            if (p.requestSent != null) metricsByProvider[p.code].requestSent = p.requestSent;
+          }
+        }
+        try {
+          await quotaService.commitTrialGlobalTomTom(
+            ctx.userId, ctx.searchId, ctx.globalTomTomReserve, metricsByProvider
+          );
+        } catch (tte) {
+          console.error('[tomtom-trial-commit-error]', ctx.searchId, tte && tte.message);
+        }
+      }
       await releaseFreeSearchHold(client, ctx.userId, ctx.holdToken);
       if (ctx.quotaMode === 'paid') {
         await leadQuotaService.releaseLeadQuota(client, { userId: ctx.userId, searchId: ctx.searchId });
@@ -586,6 +608,23 @@ async function runSearchJob(ctx) {
       await releaseFreeSearchHold(client, ctx.userId, ctx.holdToken);
       if (ctx.quotaMode === 'paid') {
         await leadQuotaService.releaseLeadQuota(client, { userId: ctx.userId, searchId: ctx.searchId });
+      }
+      // Commit global TomTom quota for trial mode even on engine-cancelled paths
+      if (ctx.quotaMode === 'trial' && ctx.globalTomTomReserve && ctx.globalTomTomReserve.periodStart) {
+        const metricsByProvider = {};
+        if (engineResult._providers) {
+          for (const p of engineResult._providers) {
+            metricsByProvider[p.code] = p.metrics || { rawCount: p.count || 0, apiCalls: 0, geocodeCalls: 0 };
+            if (p.requestSent != null) metricsByProvider[p.code].requestSent = p.requestSent;
+          }
+        }
+        try {
+          await quotaService.commitTrialGlobalTomTom(
+            ctx.userId, ctx.searchId, ctx.globalTomTomReserve, metricsByProvider
+          );
+        } catch (tte) {
+          console.error('[tomtom-trial-commit-error]', ctx.searchId, tte && tte.message);
+        }
       }
       await client.query('COMMIT');
       activeRuns.delete(String(ctx.searchId));
