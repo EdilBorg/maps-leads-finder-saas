@@ -348,12 +348,15 @@ async function search(criteria, signalOrOpts) {
   try {
     let taskId = criteria.existingTaskId ? String(criteria.existingTaskId) : null;
     let posted = false;
+    // Cost from the successful POST call — accessible in all paths where it was obtained
+    let postedCost = null;
 
     if (!taskId) {
       const payload = buildTaskPayload({ ...criteria, limit: depth });
       const post = await postTask(payload, signal);
       taskId = post.taskId;
       posted = true;
+      postedCost = post.cost != null ? Number(post.cost) : null;
 
       if (onRemoteStarted) {
         try {
@@ -384,6 +387,8 @@ async function search(criteria, signalOrOpts) {
       if (mapped) leads.push(mapped);
     }
 
+    // Convert USD cost to micro-USD for internal ledger precision
+    const costMicroUsd = postedCost != null ? Math.round(Number(postedCost) * 1_000_000) : null;
     return okResult(leads, {
       rawCount: rawItems.length,
       apiCalls: posted ? 1 : 0, // billable post only when we submitted
@@ -391,6 +396,7 @@ async function search(criteria, signalOrOpts) {
       externalRunId: taskId,
       runId: taskId,
       pendingRemote: false,
+      costMicroUsd, // <-- added
     });
   } catch (err) {
     if (err && (err.code === 'CANCELLED' || err.name === 'AbortError')) {
@@ -400,6 +406,8 @@ async function search(criteria, signalOrOpts) {
       // Task was POSTed and billed — do NOT treat as zero-cost failure.
       // pendingRemote must stay true so reservations are not released.
       const taskId = err.taskId || null;
+      // Convert USD cost to micro-USD for internal ledger precision
+      const costMicroUsd = postedCost != null ? Math.round(Number(postedCost) * 1_000_000) : null;
       const out = errorResult('TIMEOUT', err.message || 'DataForSEO timeout', {
         errorStage: 'poll',
         metadata: {
@@ -418,6 +426,7 @@ async function search(criteria, signalOrOpts) {
         apiCalls: 1, // task_post already charged
         geocodeCalls: 0,
         pendingRemote: true,
+        costMicroUsd, // <-- added: preserves real cost even on timeout
         externalRunId: taskId,
         runId: taskId,
         snapshotId: taskId,
@@ -447,9 +456,12 @@ async function search(criteria, signalOrOpts) {
       return out;
     }
     if (err && err.code === 'AUTH_ERROR') {
+      // Convert USD cost to micro-USD for internal ledger precision
+      const costMicroUsd = postedCost != null ? Math.round(Number(postedCost) * 1_000_000) : null;
       return errorResult('AUTH_ERROR', err.message || 'DataForSEO auth failed', {
         httpStatus: err.httpStatus || 401,
         errorStage: 'auth',
+        costMicroUsd, // <-- added: preserves real cost even on auth error
       });
     }
     return errorResult(err.code || 'PROVIDER_ERROR', err.message || 'dataforseo failed', {
