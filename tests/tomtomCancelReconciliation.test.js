@@ -36,18 +36,20 @@ describe('TomTom Cancel Reconciliation — code structure', () => {
     assert.match(cancelBody, /commitTrialGlobalTomTom/, 'must commit TomTom quota');
   });
 
-  it('runSearchJob commits TomTom quota on DB cancelled early return path (line ~561)', () => {
+  it('runSearchJob commits TomTom quota on DB cancelled early return path', () => {
     let dbCancelledLineNum = -1;
+    // Search the full file for the DB cancelled check (around line 473 in 1-indexed)
     for (let i = 0; i < lines.length; i++) {
-      if (lines[i].includes("status === 'cancelled')") && i > 550 && i < 570) {
+      if (lines[i].includes("st.rows[0] && st.rows[0].status === 'cancelled'")) {
         dbCancelledLineNum = i;
         break;
       }
     }
-    assert.ok(dbCancelledLineNum > 0, 'Must find DB cancelled check around line 561');
+    assert.ok(dbCancelledLineNum > 0, 'Must find DB cancelled check');
 
     let foundCommit = false;
-    for (let i = dbCancelledLineNum; i < Math.min(dbCancelledLineNum + 40, lines.length); i++) {
+    // Look ahead enough lines to cover the commit block starting at ~494
+    for (let i = dbCancelledLineNum; i < Math.min(dbCancelledLineNum + 60, lines.length); i++) {
       if (lines[i].includes('commitTrialGlobalTomTom')) {
         foundCommit = true;
         break;
@@ -56,7 +58,7 @@ describe('TomTom Cancel Reconciliation — code structure', () => {
     assert.ok(foundCommit, 'Must commit TomTom quota before DB-cancelled return');
   });
 
-  it('runSearchJob commits TomTom quota on engine-cancelled path (line ~588)', () => {
+  it('runSearchJob commits TomTom quota on engine-cancelled path', () => {
     let engineCancelledLineNum = -1;
     for (let i = 0; i < lines.length; i++) {
       if (lines[i].includes('engineResult.cancelled || engineResult.searchStatus === \'cancelled\'')) {
@@ -64,7 +66,7 @@ describe('TomTom Cancel Reconciliation — code structure', () => {
         break;
       }
     }
-    assert.ok(engineCancelledLineNum > 0, 'Must find engine cancelled check around line 588');
+    assert.ok(engineCancelledLineNum > 0, 'Must find engine cancelled check');
 
     // Look ahead 50 lines since the commit is after some UPDATE query
     let foundCommit = false;

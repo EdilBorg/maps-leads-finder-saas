@@ -479,6 +479,23 @@ async function runSearchJob(ctx) {
             searchId: ctx.searchId,
           });
         }
+        // Reconcile global TomTom quota before returning, if we have engine results.
+        // When engineResult is null/undefined, the request may still be in-flight;
+        // defer reconciliation to the post-catch path below.
+        if (ctx.quotaMode === 'trial' && ctx.globalTomTomReserve && ctx.globalTomTomReserve.periodStart && engineResult) {
+          const metricsByProvider = {};
+          if (engineResult._providers) {
+            for (const p of engineResult._providers) {
+              metricsByProvider[p.code] = p.metrics || { rawCount: p.count || 0, apiCalls: 0, geocodeCalls: 0 };
+              if (p.requestSent != null) metricsByProvider[p.code].requestSent = p.requestSent;
+            }
+          }
+          try {
+            await quotaService.commitTrialGlobalTomTom(ctx.userId, ctx.searchId, ctx.globalTomTomReserve, metricsByProvider);
+          } catch (tte) {
+            console.error('[tomtom-trial-commit-error]', ctx.searchId, tte && tte.message);
+          }
+        }
         await client.query('COMMIT');
         return;
       }
@@ -932,22 +949,26 @@ async function cancelSearch(userId, searchId) {
       // Trial mode: commit global TomTom quota if request was sent
       const globalTomTomReserve = filters.globalTomTom || (run && run.globalTomTomReserve) || null;
       if (globalTomTomReserve && globalTomTomReserve.periodStart) {
-        const metricsByProvider = {};
-        if (run && run.engineResult && run.engineResult._providers) {
+        // Only reconcile when we have definitive engine results.
+        // If engineResult is null/undefined, the Discover request may still be in-flight.
+        // Do NOT commit zero and close the idempotency key prematurely.
+        const hasEngineResult = !!(run && run.engineResult);
+        if (hasEngineResult && run.engineResult._providers) {
+          const metricsByProvider = {};
           for (const p of run.engineResult._providers) {
             metricsByProvider[p.code] = p.metrics || { rawCount: p.count || 0, apiCalls: 0, geocodeCalls: 0 };
             if (p.requestSent != null) metricsByProvider[p.code].requestSent = p.requestSent;
           }
-        }
-        try {
-          await quotaService.commitTrialGlobalTomTom(
-            userId,
-            searchId,
-            globalTomTomReserve,
-            metricsByProvider
-          );
-        } catch (tte) {
-          console.error('[tomtom-trial-commit-error]', searchId, tte && tte.message);
+          try {
+            await quotaService.commitTrialGlobalTomTom(
+              userId,
+              searchId,
+              globalTomTomReserve,
+              metricsByProvider
+            );
+          } catch (tte) {
+            console.error('[tomtom-trial-commit-error]', searchId, tte && tte.message);
+          }
         }
       }
     }

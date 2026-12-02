@@ -371,7 +371,9 @@ async function search(criteria, signalOrOpts) {
         }
         if (!country && geo.country) country = geo.country;
       } else if (geo.code === 'CANCELLED') {
-        return errorResult('CANCELLED', 'TomTom search cancelled');
+        const out = errorResult('CANCELLED', 'TomTom search cancelled');
+        out.requestSent = requestSent;
+        return out;
       } else if (geo.code === 'AUTH_ERROR' || geo.code === 'RATE_LIMIT') {
         return errorResult(geo.code, geo.message, {
           errorStage: 'geocode',
@@ -394,10 +396,10 @@ async function search(criteria, signalOrOpts) {
       process.env.TOMTOM_DISCOVER_ATTRIBUTES ||
       'results(id,title,type,position,address,subtitles,contacts,poiTypes,distanceInMeters)';
 
-    requestSent = true;
     const data = await withTimeout(
-      (sig) =>
-        fetch(DISCOVER_URL, {
+      (sig) => {
+        requestSent = true;
+        return fetch(DISCOVER_URL, {
           method: 'POST',
           headers: {
             'TomTom-Api-Key': key,
@@ -418,7 +420,8 @@ async function search(criteria, signalOrOpts) {
             });
           }
           return res.json();
-        }),
+        });
+      },
       Math.max(DEFAULT_TIMEOUT_MS, 30000),
       signal || CODE
     );
@@ -447,7 +450,9 @@ async function search(criteria, signalOrOpts) {
     return out;
   } catch (err) {
     if (err && (err.code === 'CANCELLED' || err.name === 'AbortError')) {
-      return errorResult('CANCELLED', 'TomTom search cancelled');
+      const out = errorResult('CANCELLED', 'TomTom search cancelled');
+      out.requestSent = requestSent;
+      return out;
     }
     if (err && err.code === 'PROVIDER_TIMEOUT') {
       const out = errorResult('TIMEOUT', err.message || 'TomTom timeout', { errorStage: 'search' });
