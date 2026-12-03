@@ -219,9 +219,9 @@ async function authorizeAndReserve(client, {
         ...reserveResult,
         periodStart: window.periodStart,
         periodEnd: window.periodEnd,
-        global: globalReserve && (globalReserve.periodStart || globalReserve.geo)
-          ? globalReserve
-          : null,
+        // Preserve the explicit unlimited marker as a durable distinction from
+        // an expected finite reservation whose event/period may be missing.
+        global: globalReserve || null,
         unitCostMicroUsd: reserveResult.unitCostMicroUsd,
         fixedExecutionCostMicroUsd: reserveResult.fixedExecutionCostMicroUsd,
         includeFixedCost: reserveResult.includeFixedCost,
@@ -397,7 +397,11 @@ async function resolvePendingRemoteAfterCommit(userId, searchId, providerCode, a
  * Does not call commit/release on provider_usage.
  */
 async function markPendingRemote(userId, searchId, providerCode, reservation, metrics = {}, options = {}) {
-  if (!reservation || !reservation.periodStart) {
+  const financialIdentity = metrics.financialIdentity
+    || (reservation && reservation.periodStart ? 'recorded' : 'unverified');
+  const canOmitPeriod = providerCode === 'tomtom'
+    && ['unverified', 'not_applicable'].includes(financialIdentity);
+  if (!reservation || (!reservation.periodStart && !canOmitPeriod)) {
     const err = new Error('markPendingRemote requires reservation.periodStart');
     err.code = 'PENDING_REMOTE_INVALID';
     throw err;
@@ -427,6 +431,11 @@ async function markPendingRemote(userId, searchId, providerCode, reservation, me
     global: reservation.global || null,
     unknownRemote: !!unknownRemote,
     requestSent: metrics.requestSent === true,
+    financial_identity: financialIdentity,
+    financial_identity_reason: metrics.financialIdentityReason || null,
+    global_identity: metrics.globalIdentity || (reservation.global && reservation.global.periodStart
+      ? 'recorded' : (reservation.global && reservation.global.unlimited ? 'not_applicable' : 'unverified')),
+    global_identity_reason: metrics.globalIdentityReason || null,
     reason: metrics.reason || (unknownRemote ? 'remote_id_missing' : null),
     metrics: {
       rawCount: metrics.rawCount,
@@ -436,6 +445,7 @@ async function markPendingRemote(userId, searchId, providerCode, reservation, me
       pendingRemote: metrics.pendingRemote,
     },
   };
+  const unverifiedFinancialIdentity = financialIdentity === 'unverified';
 
   const incomingStatus = unknownRemote && metrics.deferredIntervention !== true ? 'intervention' : 'pending';
   const incomingRunId = externalRunId ? String(externalRunId) : null;
@@ -507,7 +517,7 @@ async function markPendingRemote(userId, searchId, providerCode, reservation, me
          END,
          updated_at = clock_timestamp()
        WHERE pending_remote_executions.user_id = EXCLUDED.user_id
-         AND pending_remote_executions.period_start = EXCLUDED.period_start
+         AND pending_remote_executions.period_start IS NOT DISTINCT FROM EXCLUDED.period_start
          AND pending_remote_executions.reserved_results = EXCLUDED.reserved_results
          AND pending_remote_executions.reserved_cost_micro_usd = EXCLUDED.reserved_cost_micro_usd
          AND pending_remote_executions.reserved_api_calls = EXCLUDED.reserved_api_calls
@@ -528,9 +538,9 @@ async function markPendingRemote(userId, searchId, providerCode, reservation, me
         incomingStatus,
         incomingRunId,
         reservation.periodStart,
-        reservation.reservedResults || 0,
-        String(reservation.reservedCostMicroUsd || 0),
-        reservation.reservedApiCalls || 0,
+        unverifiedFinancialIdentity ? null : (reservation.reservedResults || 0),
+        unverifiedFinancialIdentity ? null : String(reservation.reservedCostMicroUsd || 0),
+        unverifiedFinancialIdentity ? null : (reservation.reservedApiCalls || 0),
         reservation.unitCostMicroUsd != null ? String(reservation.unitCostMicroUsd) : null,
         reservation.fixedExecutionCostMicroUsd != null ? String(reservation.fixedExecutionCostMicroUsd) : null,
         !!reservation.includeFixedCost,
@@ -581,6 +591,10 @@ async function persistTomTomIntent({ userId, searchId, reservation, commercialHo
     }
     const row = await markPendingRemote(userId, searchId, 'tomtom', reservation, {
       unknownRemote: true, allowMissingId: true, requestSent: false,
+      financialIdentity: reservation.trial ? 'not_applicable'
+        : (reservation.periodStart ? 'recorded' : 'unverified'),
+      globalIdentity: reservation.global && reservation.global.periodStart ? 'recorded'
+        : (reservation.global && reservation.global.unlimited ? 'not_applicable' : 'unverified'),
       reason: 'tomtom_discover_intent_persisted',
     }, { client });
     await client.query('COMMIT');
@@ -607,28 +621,84 @@ async function markTomTomRequestSent(userId, searchId) {
 /** A provider callback proves Discover was not invoked; release all ledgers atomically. */
 async function resolveTomTomNotSent({ userId, searchId, reservation, commercialHold = false }) {
   const client = await getPool().connect();
+  let transactionCommitted = false;
   try {
     await client.query('BEGIN');
     await lockUserForUpdate(client, userId);
     await client.query('SELECT pg_advisory_xact_lock(hashtext($1::text), hashtext($2::text))', [String(searchId), 'tomtom']);
-    const { rows } = await client.query(
-      `UPDATE pending_remote_executions SET status='expired', resolved_at=clock_timestamp(),
-         last_error='confirmed_not_sent', lease_owner=NULL, lease_expires_at=NULL, updated_at=clock_timestamp(),
-         metadata=COALESCE(metadata,'{}'::jsonb) || '{"confirmedNotSent":true}'::jsonb
+    const { rows: pendingRows } = await client.query(
+      `SELECT * FROM pending_remote_executions
        WHERE user_id=$1 AND search_id=$2 AND provider_code='tomtom'
-         AND status IN ('pending','intervention') RETURNING id`, [userId, searchId]
+         AND status IN ('pending','intervention') FOR UPDATE`, [userId, searchId]
     );
-    if (rows.length && reservation) {
-      if (reservation.periodStart) await providerUsageService.release({
-        userId, providerCode: 'tomtom', periodStart: reservation.periodStart,
-        reservedResults: reservation.reservedResults || 0,
-        reservedCostMicroUsd: reservation.reservedCostMicroUsd || 0,
-        reservedApiCalls: reservation.reservedApiCalls || 0, searchId,
+    const pending = pendingRows[0];
+    if (!pending) {
+      await client.query('COMMIT');
+      transactionCommitted = true;
+      return { ok: true, released: false };
+    }
+    const financialProof = await providerUsageService.getSearchReservationProof(client, {
+      userId, searchId, providerCode: 'tomtom', required: !(reservation && reservation.trial),
+      expected: reservation && !reservation.trial ? reservation : null,
+    });
+    const expectedGlobal = reservation && reservation.global || null;
+    const globalRequired = !!(expectedGlobal && expectedGlobal.unlimited !== true
+      && expectedGlobal.periodStart) || !(expectedGlobal && expectedGlobal.unlimited === true);
+    const globalProof = await providerUsageService.getGlobalTomTomReservationProof(client, {
+      userId, searchId, required: globalRequired, expected: expectedGlobal,
+    });
+    const pendingMetadata = pending.metadata || {};
+    const bad = !financialProof.ok
+      ? { key: 'financial_identity', reason: financialProof.reason || 'financial_identity_unverified' }
+      : (!globalProof.ok ? { key: 'global_identity', reason: globalProof.reason || 'global_identity_unverified' }
+        : (pendingMetadata.financial_identity === 'unverified' && financialProof.status !== 'verified'
+          ? { key: 'financial_identity', reason: pendingMetadata.financial_identity_reason || 'financial_identity_unverified' }
+          : (pendingMetadata.global_identity === 'unverified' && globalProof.status !== 'verified'
+            ? { key: 'global_identity', reason: pendingMetadata.global_identity_reason || 'global_identity_unverified' } : null)));
+    if (bad) {
+      await client.query(
+        `UPDATE pending_remote_executions SET metadata=COALESCE(metadata,'{}'::jsonb) || $2::jsonb,
+           last_error=$3, updated_at=clock_timestamp() WHERE id=$1`,
+        [pending.id, JSON.stringify({ [bad.key]: 'unverified', [`${bad.key}_reason`]: bad.reason }),
+          `quota_integrity_unverified:${bad.key}:${bad.reason}`]
+      );
+      await client.query('COMMIT');
+      transactionCommitted = true;
+      const err = new Error(`TomTom no-send resolution blocked: ${bad.key} is unverified`);
+      err.code = bad.key === 'financial_identity'
+        ? 'TOMTOM_FINANCIAL_IDENTITY_UNVERIFIED' : 'TOMTOM_GLOBAL_IDENTITY_UNVERIFIED';
+      throw err;
+    }
+    const finance = financialProof.status === 'verified' ? financialProof.reservation : null;
+    const global = globalProof.status === 'verified' ? globalProof.reservation : null;
+    await client.query(
+      `UPDATE pending_remote_executions SET status='expired', period_start=$2,
+         reserved_results=$3,reserved_cost_micro_usd=$4,reserved_api_calls=$5,
+         resolved_at=clock_timestamp(), last_error='confirmed_not_sent',
+         lease_owner=NULL,lease_expires_at=NULL,updated_at=clock_timestamp(),
+         metadata=COALESCE(metadata,'{}'::jsonb) || $6::jsonb
+       WHERE id=$1 AND status IN ('pending','intervention')`,
+      [pending.id, finance && finance.periodStart || null,
+        finance ? finance.reservedResults : null,
+        finance ? finance.reservedCostMicroUsd : null,
+        finance ? finance.reservedApiCalls : null,
+        JSON.stringify({ confirmedNotSent: true,
+          financial_identity: finance ? 'verified' : 'not_applicable',
+          global: global || { unlimited: true, reservedCalls: 0 },
+          global_identity: global ? 'verified' : 'not_applicable' })]
+    );
+    if (finance) {
+      await providerUsageService.release({
+        userId, providerCode: 'tomtom', periodStart: finance.periodStart,
+        reservedResults: finance.reservedResults,
+        reservedCostMicroUsd: finance.reservedCostMicroUsd,
+        reservedApiCalls: finance.reservedApiCalls, searchId,
         idempotencyKey: `release:${userId}:${searchId}:tomtom`, client, reason: 'confirmed_not_sent',
       });
-      const global = reservation.global;
-      if (global && global.periodStart && !global.unlimited) await providerUsageService.releaseGlobalTomTomCalls(
-        global.periodStart, global.reservedCalls || 0,
+    }
+    if (global) {
+      await providerUsageService.releaseGlobalTomTomCalls(
+        global.periodStart, global.reservedCalls,
         { idempotencyKey: reservation.trial
           ? `gcommit-trial:${userId}:${searchId}:tomtom`
           : `grelease:${userId}:${searchId}:tomtom`, searchId, userId, client }
@@ -636,9 +706,12 @@ async function resolveTomTomNotSent({ userId, searchId, reservation, commercialH
     }
     if (commercialHold) await searchQuotaService.releaseSearchQuota(client, { userId, searchId, reason: 'reconciled_not_sent' });
     await client.query('COMMIT');
-    return { ok: true, released: rows.length > 0 };
+    transactionCommitted = true;
+    return { ok: true, released: true };
   } catch (err) {
-    try { await client.query('ROLLBACK'); } catch (_) {}
+    if (!transactionCommitted) {
+      try { await client.query('ROLLBACK'); } catch (_) {}
+    }
     throw err;
   } finally { client.release(); }
 }
@@ -650,13 +723,16 @@ async function commitTrialGlobalTomTom(userId, searchId, globalReserve, metricsB
   const tomtomMetrics = metricsByProvider && metricsByProvider.tomtom;
   if (tomtomMetrics && tomtomMetrics.pendingRemote) {
     await markPendingRemote(userId, searchId, 'tomtom', {
-      periodStart: globalReserve.periodStart || new Date().toISOString(),
+      periodStart: null,
       reservedResults: 0, reservedCostMicroUsd: 0, reservedApiCalls: 0,
-      global: globalReserve.periodStart ? globalReserve : null,
+      global: globalReserve,
     }, {
       ...tomtomMetrics,
       unknownRemote: true,
       allowMissingId: true,
+      financialIdentity: 'not_applicable',
+      globalIdentity: globalReserve.periodStart ? 'recorded'
+        : (globalReserve.unlimited ? 'not_applicable' : 'unverified'),
       reason: 'tomtom_discover_outcome_uncertain',
     });
     return { ok: true, pendingRemote: true };

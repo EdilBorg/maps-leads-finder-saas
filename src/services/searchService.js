@@ -280,6 +280,9 @@ async function startSearch(opts) {
             commercialQuotaUnits: auth.quotaUnits,
             commercialQuotaHoldId: quotaHoldId,
             allowedProviders: allowedCodes,
+            globalTomTom: auth.globalTomTom
+              || ((auth.providers || []).find((p) => p.code === 'tomtom' && p.allowed)?.reserve?.global)
+              || null,
             reservations: (auth.providers || []).filter((p) => p.allowed && p.reserve).map((p) => ({
               code: p.code, reserve: p.reserve,
             })),
@@ -389,8 +392,7 @@ async function runSearchJob(ctx) {
             const isTrial = ctx.quotaMode === 'trial' || !reservation || !reservation.reserve;
             const tomtomReservation = isTrial
               ? {
-                  periodStart: ctx.globalTomTomReserve && ctx.globalTomTomReserve.periodStart
-                    || new Date().toISOString(),
+                  periodStart: null,
                   reservedResults: 0, reservedCostMicroUsd: 0, reservedApiCalls: 0,
                   global: ctx.globalTomTomReserve || null, trial: true,
                 }

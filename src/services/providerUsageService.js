@@ -535,6 +535,149 @@ async function releaseGlobalTomTomCalls(periodStart, reservedCalls, opts = {}) {
   return commitGlobalTomTomCalls(periodStart, reservedCalls, 0, opts);
 }
 
+function sameTimestamp(a, b) {
+  const left = new Date(a).getTime();
+  const right = new Date(b).getTime();
+  return Number.isFinite(left) && Number.isFinite(right) && left === right;
+}
+
+/** Rebuild the per-user/provider reservation only from its reserve event and
+ * the matching provider_usage row. The global TomTom book is deliberately
+ * verified by a separate helper below. Caller owns the transaction. */
+async function getSearchReservationProof(client, {
+  userId, searchId, providerCode = 'tomtom', required = true, expected = null,
+}) {
+  const { rows: events } = await client.query(
+    `SELECT * FROM provider_usage_events
+     WHERE user_id=$1 AND search_id=$2 AND provider_code=$3
+     ORDER BY created_at, id FOR UPDATE`, [userId, searchId, providerCode]
+  );
+  const reserves = events.filter((event) => event.event_type === 'reserve');
+  const settlements = events.filter((event) => event.event_type !== 'reserve');
+  if (!reserves.length && !settlements.length && !required) {
+    return { ok: true, status: 'not_applicable', reservation: null };
+  }
+  if (reserves.length !== 1 || settlements.length) {
+    return { ok: false, status: 'unverified', reason: reserves.length
+      ? 'financial_reservation_has_prior_settlement_or_duplicate'
+      : 'financial_reservation_event_missing' };
+  }
+  if (!required) return { ok: false, status: 'unverified', reason: 'unexpected_financial_reservation' };
+
+  const event = reserves[0];
+  const snapshot = event.metadata || {};
+  const periodStart = snapshot.periodStart;
+  const periodEnd = snapshot.periodEnd;
+  const startMs = periodStart ? new Date(periodStart).getTime() : NaN;
+  const endMs = periodEnd ? new Date(periodEnd).getTime() : NaN;
+  if (!event.idempotency_key
+    || event.idempotency_key !== `reserve:${userId}:${searchId}:${providerCode}`
+    || !Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) {
+    return { ok: false, status: 'unverified', reason: 'financial_reservation_period_invalid' };
+  }
+  const values = {
+    reservedResults: Number(event.results_delta),
+    reservedCostMicroUsd: String(event.cost_micro_usd_delta),
+    reservedApiCalls: Number(event.api_calls_delta),
+  };
+  let eventCost;
+  try { eventCost = BigInt(values.reservedCostMicroUsd); } catch (_) { eventCost = null; }
+  if (!Number.isSafeInteger(values.reservedResults) || values.reservedResults < 0
+    || !Number.isSafeInteger(values.reservedApiCalls) || values.reservedApiCalls < 0
+    || eventCost == null || eventCost < 0n) {
+    return { ok: false, status: 'unverified', reason: 'financial_reservation_amount_invalid' };
+  }
+  if (expected) {
+    let expectedCost = null;
+    if (expected.reservedCostMicroUsd != null) {
+      try { expectedCost = BigInt(String(expected.reservedCostMicroUsd)); } catch (_) { /* invalid snapshot */ }
+    }
+    if ((expected.periodStart && !sameTimestamp(expected.periodStart, periodStart))
+      || (expected.reservedResults != null && Number(expected.reservedResults) !== values.reservedResults)
+      || (expected.reservedApiCalls != null && Number(expected.reservedApiCalls) !== values.reservedApiCalls)
+      || (expected.reservedCostMicroUsd != null
+        && (expectedCost == null || expectedCost !== eventCost))) {
+      return { ok: false, status: 'unverified', reason: 'financial_reservation_snapshot_mismatch' };
+    }
+  }
+
+  const { rows: usageRows } = await client.query(
+    `SELECT * FROM provider_usage
+     WHERE user_id=$1 AND provider_code=$2 AND period_start=$3 FOR UPDATE`,
+    [userId, providerCode, periodStart]
+  );
+  const usage = usageRows[0];
+  if (!usage || Number(usage.results_reserved) < values.reservedResults
+    || Number(usage.api_calls_reserved) < values.reservedApiCalls
+    || BigInt(String(usage.cost_micro_usd_reserved)) < eventCost) {
+    return { ok: false, status: 'unverified', reason: 'financial_usage_row_does_not_cover_reservation' };
+  }
+  return {
+    ok: true, status: 'verified', eventId: event.id,
+    reservation: {
+      periodStart: new Date(periodStart).toISOString(),
+      periodEnd: new Date(periodEnd).toISOString(),
+      ...values,
+      unitCostMicroUsd: snapshot.unitCostMicroUsd != null ? String(snapshot.unitCostMicroUsd) : null,
+      fixedExecutionCostMicroUsd: snapshot.fixedExecutionCostMicroUsd != null
+        ? String(snapshot.fixedExecutionCostMicroUsd) : null,
+      includeFixedCost: snapshot.includeFixedCost === true,
+      pricingVersion: event.pricing_version || null,
+      eventId: event.id,
+      idempotencyKey: event.idempotency_key,
+    },
+  };
+}
+
+/** Verify a global TomTom reservation only against its own event and usage row. */
+async function getGlobalTomTomReservationProof(client, {
+  userId, searchId, required = true, expected = null,
+}) {
+  const { rows: events } = await client.query(
+    `SELECT * FROM provider_global_usage_events
+     WHERE user_id=$1 AND search_id=$2 AND provider_code='tomtom'
+     ORDER BY created_at, id FOR UPDATE`, [userId, searchId]
+  );
+  const reserves = events.filter((event) => event.event_type === 'reserve');
+  const settlements = events.filter((event) => event.event_type !== 'reserve');
+  if (!reserves.length && !settlements.length && !required && expected && expected.unlimited === true) {
+    return { ok: true, status: 'not_applicable', reservation: { unlimited: true, reservedCalls: 0 } };
+  }
+  if (!reserves.length && !settlements.length && !required && expected == null) {
+    return { ok: true, status: 'not_applicable', reservation: null };
+  }
+  if (reserves.length !== 1 || settlements.length) {
+    return { ok: false, status: 'unverified', reason: reserves.length
+      ? 'global_reservation_has_prior_settlement_or_duplicate'
+      : 'global_reservation_event_missing' };
+  }
+  const event = reserves[0];
+  const calls = Number(event.calls_delta);
+  if (!event.idempotency_key || !Number.isSafeInteger(calls) || calls < 1
+    || (expected && expected.unlimited === true)
+    || (expected && expected.periodStart && !sameTimestamp(expected.periodStart, event.period_start))
+    || (expected && expected.reservedCalls != null && Number(expected.reservedCalls) !== calls)) {
+    return { ok: false, status: 'unverified', reason: 'global_reservation_snapshot_mismatch' };
+  }
+  const { rows } = await client.query(
+    `SELECT calls_reserved,period_end FROM provider_global_usage
+     WHERE provider_code='tomtom' AND period_start=$1 FOR UPDATE`, [event.period_start]
+  );
+  if (!rows[0] || Number(rows[0].calls_reserved) < calls
+    || new Date(rows[0].period_end).getTime() <= new Date(event.period_start).getTime()) {
+    return { ok: false, status: 'unverified', reason: 'global_usage_row_does_not_cover_reservation' };
+  }
+  return {
+    ok: true, status: 'verified', eventId: event.id,
+    reservation: {
+      periodStart: new Date(event.period_start).toISOString(),
+      reservedCalls: calls,
+      eventId: event.id,
+      idempotencyKey: event.idempotency_key,
+    },
+  };
+}
+
 async function getUserUsageSummary(userId, periodStart) {
   const { rows } = await getPool().query(
     `SELECT * FROM provider_usage WHERE user_id=$1 AND period_start=$2 ORDER BY provider_code`,
@@ -556,5 +699,6 @@ async function getUserUsageSummary(userId, periodStart) {
 module.exports = {
   getActivePricing, reserve, commit, release,
   getTomTomGlobalConfig, reserveGlobalTomTomCalls, commitGlobalTomTomCalls, releaseGlobalTomTomCalls,
+  getSearchReservationProof, getGlobalTomTomReservationProof,
   getUserUsageSummary, globalPeriodWindow, toBigIntSafe, bigToNumber,
 };

@@ -3,6 +3,7 @@
 /** Commercial quota in search units. Provider finances remain in providerUsageService. */
 const { lockUserForUpdate } = require('./freeSearchHold');
 const subscriptionService = require('./subscriptionService');
+const providerUsageService = require('./providerUsageService');
 
 const FREE_SEARCH_UNITS = 5;
 const PRO_SEARCH_UNITS = 30;
@@ -250,7 +251,7 @@ async function resolvePendingRemoteQuota(client, { userId, searchId, sent }) {
 async function recoverOrphanedSearchQuotaHolds({ limit = 100 } = {}) {
   const pool = getPool();
   const { rows } = await pool.query(
-    `SELECT h.user_id, h.search_id, h.user_id AS "userId", h.search_id AS "searchId"
+    `SELECT h.user_id, h.search_id, h.user_id AS "userId", h.search_id AS "searchId", h.quota_type
      FROM search_quota_holds h
      WHERE (h.status = 'held' AND h.hold_expires_at <= NOW())
         OR (h.status = 'pending_remote' AND h.updated_at <= NOW() - INTERVAL '2 minutes'
@@ -302,13 +303,38 @@ async function recoverOrphanedSearchQuotaHolds({ limit = 100 } = {}) {
           const savedReservation = (Array.isArray(filters.reservations) ? filters.reservations : [])
             .find((item) => item && item.code === 'tomtom' && item.reserve);
           const financial = savedReservation && savedReservation.reserve || {};
-          const global = financial.global || filters.globalTomTom || null;
+          const globalSnapshot = financial.global || filters.globalTomTom || null;
+          const financialProof = await providerUsageService.getSearchReservationProof(client, {
+            userId: candidate.user_id,
+            searchId: candidate.search_id,
+            providerCode: 'tomtom',
+            required: candidate.quota_type === 'pro' || !!savedReservation,
+            expected: savedReservation ? financial : null,
+          });
+          const globalRequired = globalSnapshot && globalSnapshot.unlimited === true
+            ? false
+            : !!(globalSnapshot || (Array.isArray(filters.allowedProviders)
+              && filters.allowedProviders.includes('tomtom')) || tomtom);
+          const globalProof = await providerUsageService.getGlobalTomTomReservationProof(client, {
+            userId: candidate.user_id,
+            searchId: candidate.search_id,
+            required: globalRequired,
+            expected: globalSnapshot,
+          });
+          const financeVerified = financialProof.status === 'verified';
+          const globalVerified = ['verified', 'not_applicable'].includes(globalProof.status);
+          const global = globalProof.status === 'verified'
+            ? globalProof.reservation
+            : (globalProof.status === 'not_applicable' ? { unlimited: true, reservedCalls: 0 } : null);
           const reservation = {
-            ...financial,
-            periodStart: financial.periodStart || (global && global.periodStart) || new Date().toISOString(),
-            reservedResults: financial.reservedResults || 0,
-            reservedCostMicroUsd: financial.reservedCostMicroUsd || 0,
-            reservedApiCalls: financial.reservedApiCalls || 0,
+            ...(financeVerified ? financialProof.reservation : {}),
+            periodStart: financeVerified ? financialProof.reservation.periodStart : null,
+            reservedResults: financeVerified ? financialProof.reservation.reservedResults
+              : (financialProof.status === 'not_applicable' ? 0 : null),
+            reservedCostMicroUsd: financeVerified ? financialProof.reservation.reservedCostMicroUsd
+              : (financialProof.status === 'not_applicable' ? 0 : null),
+            reservedApiCalls: financeVerified ? financialProof.reservation.reservedApiCalls
+              : (financialProof.status === 'not_applicable' ? 0 : null),
             global,
           };
           const quotaService = require('./quotaService');
@@ -317,6 +343,11 @@ async function recoverOrphanedSearchQuotaHolds({ limit = 100 } = {}) {
             allowMissingId: true,
             requestSent: !!(tomtom.requestSent || (tomtom.metrics && tomtom.metrics.requestSent)),
             pendingRemote: true,
+            financialIdentity: financeVerified ? 'verified'
+              : (financialProof.status === 'not_applicable' ? 'not_applicable' : 'unverified'),
+            financialIdentityReason: financialProof.reason || null,
+            globalIdentity: globalVerified ? globalProof.status : 'unverified',
+            globalIdentityReason: globalProof.reason || null,
             reason: 'orphaned_tomtom_outcome_unknown',
           }, { client });
         }

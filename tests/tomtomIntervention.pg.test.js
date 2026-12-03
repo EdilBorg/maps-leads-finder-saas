@@ -55,20 +55,42 @@ describe('TomTom intervention PostgreSQL', { skip: !RUN }, () => {
       financial = await usageService.reserve({
         userId, providerCode: 'tomtom', periodStart: period.periodStart, periodEnd: period.periodEnd,
         results: 100, apiCalls: 1, searchId,
-        idempotencyKey: `int-provider-reserve:${searchId}`,
+        idempotencyKey: `reserve:${userId}:${searchId}:tomtom`,
         limits: { maxResults: null, maxCostMicroUsd: null, maxApiCalls: null }, client,
       });
       assert.equal(financial.ok, true);
       const reserve = { ...financial, periodStart: period.periodStart, periodEnd: period.periodEnd, global };
       await client.query('COMMIT');
       await quotaService.persistTomTomIntent({ userId, searchId, reservation: reserve, commercialHold: true });
-      return { userId, searchId, period, reserve,
+      return { userId, searchId, period, reserve, global,
         globalUsedBefore: Number(globalBefore.rows[0].calls_used),
         globalReservedBefore: Number(globalBefore.rows[0].calls_reserved) };
     } catch (err) {
       await client.query('ROLLBACK');
       throw err;
     } finally { client.release(); }
+  }
+
+  async function makeOrphan(f, mutate = null) {
+    await pool.query(`DELETE FROM pending_remote_executions WHERE search_id=$1 AND provider_code='tomtom'`, [f.searchId]);
+    if (mutate) await mutate(f);
+    await pool.query(
+      `UPDATE search_quota_holds SET status='held',hold_expires_at=NOW()-INTERVAL '1 minute',updated_at=NOW()-INTERVAL '3 minutes'
+       WHERE search_id=$1`, [f.searchId]
+    );
+    await pool.query(
+      `UPDATE searches SET
+         providers_used=$3::jsonb,
+         filters=$4::jsonb
+       WHERE id=$1 AND user_id=$2`,
+      [f.searchId, f.userId,
+        JSON.stringify([{ code: 'tomtom', status: 'running', metrics: { apiCalls: 0 } }]),
+        JSON.stringify({
+          quotaMode: 'paid', allowedProviders: ['tomtom'],
+          reservations: [{ code: 'tomtom', reserve: f.reserve }],
+          globalTomTom: f.global,
+        })]
+    );
   }
 
   before(async () => {
@@ -90,6 +112,7 @@ describe('TomTom intervention PostgreSQL', { skip: !RUN }, () => {
     await pool.query(`DELETE FROM tomtom_intervention_events WHERE pending_remote_id IN (SELECT id FROM pending_remote_executions WHERE search_id=ANY($1::uuid[]))`, [searches]);
     await pool.query(`DELETE FROM pending_remote_executions WHERE search_id=ANY($1::uuid[])`, [searches]);
     await pool.query(`DELETE FROM provider_usage_events WHERE search_id=ANY($1::uuid[])`, [searches]);
+    await pool.query(`DELETE FROM provider_global_usage_events WHERE search_id=ANY($1::uuid[])`, [searches]);
     await pool.query(`DELETE FROM search_quota_holds WHERE search_id=ANY($1::uuid[])`, [searches]);
     await pool.query(`DELETE FROM provider_usage WHERE user_id=ANY($1::uuid[])`, [users]);
     await pool.query(`DELETE FROM searches WHERE id=ANY($1::uuid[])`, [searches]);
@@ -191,6 +214,172 @@ describe('TomTom intervention PostgreSQL', { skip: !RUN }, () => {
         evidence: 'Test harness records that this test request was not issued.',
       },
     });
+  });
+
+  it('recovers the exact financial period and amounts from the original reserve event', async () => {
+    const f = await fixture();
+    await makeOrphan(f);
+    const recovered = await require('../src/services/searchQuotaService').recoverOrphanedSearchQuotaHolds({ limit: 10000 });
+    assert.ok(recovered.held >= 1);
+    const { rows } = await pool.query(
+      `SELECT period_start,reserved_results,reserved_cost_micro_usd,reserved_api_calls,metadata
+       FROM pending_remote_executions WHERE search_id=$1 AND provider_code='tomtom'`, [f.searchId]
+    );
+    assert.equal(new Date(rows[0].period_start).getTime(), new Date(f.period.periodStart).getTime());
+    assert.equal(Number(rows[0].reserved_results), Number(f.reserve.reservedResults));
+    assert.equal(String(rows[0].reserved_cost_micro_usd), String(f.reserve.reservedCostMicroUsd));
+    assert.equal(Number(rows[0].reserved_api_calls), Number(f.reserve.reservedApiCalls));
+    assert.equal(rows[0].metadata.financial_identity, 'verified');
+    const events = await pool.query(
+      `SELECT COUNT(*)::int AS count FROM provider_usage_events
+       WHERE user_id=$1 AND search_id=$2 AND provider_code='tomtom' AND event_type='reserve'`,
+      [f.userId, f.searchId]
+    );
+    assert.equal(Number(events.rows[0].count), 1);
+    const usage = await pool.query(
+      `SELECT results_reserved,cost_micro_usd_reserved,api_calls_reserved FROM provider_usage
+       WHERE user_id=$1 AND provider_code='tomtom' AND period_start=$2`, [f.userId, f.period.periodStart]
+    );
+    assert.equal(Number(usage.rows[0].results_reserved), Number(f.reserve.reservedResults));
+    assert.equal(String(usage.rows[0].cost_micro_usd_reserved), String(f.reserve.reservedCostMicroUsd));
+    assert.equal(Number(usage.rows[0].api_calls_reserved), Number(f.reserve.reservedApiCalls));
+  });
+
+  it('keeps financial and global holds protected when the original finance event is missing', async () => {
+    const f = await fixture();
+    await makeOrphan(f, async () => {
+      await pool.query(`DELETE FROM provider_usage_events WHERE idempotency_key=$1`, [f.reserve.idempotencyKey]);
+    });
+    const recovered = await require('../src/services/searchQuotaService').recoverOrphanedSearchQuotaHolds({ limit: 10000 });
+    assert.ok(recovered.held >= 1);
+    const { rows } = await pool.query(
+      `SELECT id,status,period_start,reserved_results,reserved_cost_micro_usd,reserved_api_calls,metadata
+       FROM pending_remote_executions WHERE search_id=$1 AND provider_code='tomtom'`, [f.searchId]
+    );
+    assert.equal(rows[0].status, 'intervention');
+    assert.equal(rows[0].period_start, null);
+    assert.equal(rows[0].reserved_results, null);
+    assert.equal(rows[0].reserved_cost_micro_usd, null);
+    assert.equal(rows[0].reserved_api_calls, null);
+    assert.equal(rows[0].metadata.financial_identity, 'unverified');
+    await assert.rejects(
+      require('../src/services/tomtomInterventionService').resolveTomTomIntervention({
+        id: rows[0].id, actorUserId: f.userId,
+        input: { action: 'confirm_not_sent', evidenceType: 'request_trace', evidence: 'External trace proves request was not sent.' },
+      }),
+      { code: 'TOMTOM_FINANCIAL_IDENTITY_UNVERIFIED' }
+    );
+    await assert.rejects(
+      require('../src/services/quotaService').resolveTomTomNotSent({
+        userId: f.userId, searchId: f.searchId,
+        reservation: { trial: true, global: f.global }, commercialHold: true,
+      }),
+      { code: 'TOMTOM_FINANCIAL_IDENTITY_UNVERIFIED' }
+    );
+    const financial = await pool.query(
+      `SELECT results_reserved,cost_micro_usd_reserved,api_calls_reserved FROM provider_usage
+       WHERE user_id=$1 AND provider_code='tomtom' AND period_start=$2`, [f.userId, f.period.periodStart]
+    );
+    assert.equal(Number(financial.rows[0].results_reserved), Number(f.reserve.reservedResults));
+    assert.equal(String(financial.rows[0].cost_micro_usd_reserved), String(f.reserve.reservedCostMicroUsd));
+    assert.equal(Number(financial.rows[0].api_calls_reserved), Number(f.reserve.reservedApiCalls));
+    const global = await pool.query(
+      `SELECT calls_reserved,calls_used FROM provider_global_usage WHERE provider_code='tomtom' AND period_start=$1`,
+      [f.global.periodStart]
+    );
+    assert.equal(Number(global.rows[0].calls_reserved), f.globalReservedBefore);
+    const commercial = await pool.query(`SELECT status FROM search_quota_holds WHERE search_id=$1`, [f.searchId]);
+    assert.equal(commercial.rows[0].status, 'pending_remote');
+    const marked = await pool.query(`SELECT status,last_error FROM pending_remote_executions WHERE id=$1`, [rows[0].id]);
+    assert.equal(marked.rows[0].status, 'intervention');
+    assert.match(marked.rows[0].last_error, /financial_identity/);
+  });
+
+  it('rejects a reserve event for a different provider instead of associating it', async () => {
+    const f = await fixture();
+    await makeOrphan(f, async () => {
+      await pool.query(`UPDATE provider_usage_events SET provider_code='dataforseo' WHERE idempotency_key=$1`, [f.reserve.idempotencyKey]);
+    });
+    const recovered = await require('../src/services/searchQuotaService').recoverOrphanedSearchQuotaHolds({ limit: 10000 });
+    assert.ok(recovered.held >= 1);
+    const { rows } = await pool.query(
+      `SELECT id,period_start,reserved_results,metadata FROM pending_remote_executions WHERE search_id=$1 AND provider_code='tomtom'`,
+      [f.searchId]
+    );
+    assert.equal(rows[0].period_start, null);
+    assert.equal(Number(rows[0].reserved_results), 0);
+    assert.equal(rows[0].metadata.financial_identity, 'unverified');
+    await assert.rejects(
+      require('../src/services/tomtomInterventionService').resolveTomTomIntervention({
+        id: rows[0].id, actorUserId: f.userId,
+        input: { action: 'confirm_not_sent', evidenceType: 'request_trace', evidence: 'Provider mismatch must block release.' },
+      }),
+      { code: 'TOMTOM_FINANCIAL_IDENTITY_UNVERIFIED' }
+    );
+    const financial = await pool.query(
+      `SELECT api_calls_reserved FROM provider_usage WHERE user_id=$1 AND provider_code='tomtom' AND period_start=$2`,
+      [f.userId, f.period.periodStart]
+    );
+    assert.equal(Number(financial.rows[0].api_calls_reserved), Number(f.reserve.reservedApiCalls));
+  });
+
+  it('keeps the intervention unresolved when the saved financial amount conflicts with its event', async () => {
+    const f = await fixture();
+    f.reserve.reservedCostMicroUsd = String(BigInt(f.reserve.reservedCostMicroUsd) + 1n);
+    await makeOrphan(f);
+    const recovered = await require('../src/services/searchQuotaService').recoverOrphanedSearchQuotaHolds({ limit: 10000 });
+    assert.ok(recovered.held >= 1);
+    const { rows } = await pool.query(
+      `SELECT id,status,period_start,reserved_results,reserved_cost_micro_usd,metadata
+       FROM pending_remote_executions WHERE search_id=$1 AND provider_code='tomtom'`, [f.searchId]
+    );
+    assert.equal(rows[0].status, 'intervention');
+    assert.equal(rows[0].period_start, null);
+    assert.equal(rows[0].reserved_results, null);
+    assert.equal(rows[0].reserved_cost_micro_usd, null);
+    assert.equal(rows[0].metadata.financial_identity, 'unverified');
+    assert.match(rows[0].metadata.financial_identity_reason, /snapshot_mismatch/);
+    await assert.rejects(
+      require('../src/services/tomtomInterventionService').resolveTomTomIntervention({
+        id: rows[0].id, actorUserId: f.userId,
+        input: { action: 'confirm_not_sent', evidenceType: 'request_trace', evidence: 'Cost snapshot mismatch must block release.' },
+      }),
+      { code: 'TOMTOM_FINANCIAL_IDENTITY_UNVERIFIED' }
+    );
+    const financial = await pool.query(
+      `SELECT results_reserved,cost_micro_usd_reserved,api_calls_reserved FROM provider_usage
+       WHERE user_id=$1 AND provider_code='tomtom' AND period_start=$2`, [f.userId, f.period.periodStart]
+    );
+    assert.equal(Number(financial.rows[0].results_reserved), Number(f.reserve.reservedResults));
+    assert.equal(String(financial.rows[0].cost_micro_usd_reserved), String(BigInt(f.reserve.reservedCostMicroUsd) - 1n));
+    assert.equal(Number(financial.rows[0].api_calls_reserved), Number(f.reserve.reservedApiCalls));
+  });
+
+  it('concurrent orphan recoveries create one intervention and no duplicate reserve', async () => {
+    const f = await fixture();
+    await makeOrphan(f);
+    const service = require('../src/services/searchQuotaService');
+    await Promise.all([
+      service.recoverOrphanedSearchQuotaHolds({ limit: 10000 }),
+      service.recoverOrphanedSearchQuotaHolds({ limit: 10000 }),
+    ]);
+    const remote = await pool.query(
+      `SELECT COUNT(*)::int AS count FROM pending_remote_executions
+       WHERE search_id=$1 AND provider_code='tomtom' AND status IN ('pending','reconciling','intervention')`, [f.searchId]
+    );
+    assert.equal(Number(remote.rows[0].count), 1);
+    const events = await pool.query(
+      `SELECT COUNT(*)::int AS count FROM provider_usage_events
+       WHERE user_id=$1 AND search_id=$2 AND provider_code='tomtom' AND event_type='reserve'`,
+      [f.userId, f.searchId]
+    );
+    assert.equal(Number(events.rows[0].count), 1);
+    const usage = await pool.query(
+      `SELECT results_reserved,api_calls_reserved FROM provider_usage WHERE user_id=$1 AND provider_code='tomtom' AND period_start=$2`,
+      [f.userId, f.period.periodStart]
+    );
+    assert.equal(Number(usage.rows[0].results_reserved), Number(f.reserve.reservedResults));
+    assert.equal(Number(usage.rows[0].api_calls_reserved), Number(f.reserve.reservedApiCalls));
   });
 
   it('keeps the reservation protected if the process stops before the sent marker', async () => {

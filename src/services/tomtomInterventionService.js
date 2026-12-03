@@ -50,6 +50,7 @@ async function resolveTomTomIntervention({ id, actorUserId, input }) {
   if (!actorUserId) { const err = new Error('Operador não identificado.'); err.code = 'INTERVENTION_ACTOR_REQUIRED'; throw err; }
   const pool = getPool();
   const client = await pool.connect();
+  let transactionCommitted = false;
   try {
     await client.query('BEGIN');
     const initial = await client.query(
@@ -74,6 +75,7 @@ async function resolveTomTomIntervention({ id, actorUserId, input }) {
         const err = new Error('A intervenção já foi resolvida com outra decisão.'); err.code = 'INTERVENTION_ALREADY_RESOLVED'; throw err;
       }
       await client.query('COMMIT');
+      transactionCommitted = true;
       return { ok: true, replayed: true, status: existing.rows[0].new_status };
     }
     if (row.status !== 'intervention') {
@@ -81,7 +83,128 @@ async function resolveTomTomIntervention({ id, actorUserId, input }) {
     }
 
     const metadata = row.metadata || {};
-    const globalReserve = metadata.global || null;
+    const { rows: commercialRows } = await client.query(
+      `SELECT quota_type,status FROM search_quota_holds
+       WHERE user_id=$1 AND search_id=$2 FOR UPDATE`, [row.user_id, row.search_id]
+    );
+    const { rows: searchRows } = await client.query(
+      `SELECT filters FROM searches WHERE id=$1 AND user_id=$2 FOR UPDATE`, [row.search_id, row.user_id]
+    );
+    let filters = searchRows[0] && searchRows[0].filters;
+    if (typeof filters === 'string') {
+      try { filters = JSON.parse(filters); } catch (_) { filters = {}; }
+    }
+    if (!filters || typeof filters !== 'object') filters = {};
+    const savedFinancial = (Array.isArray(filters.reservations) ? filters.reservations : [])
+      .find((entry) => entry && entry.code === 'tomtom' && entry.reserve);
+    const financialRequired = (commercialRows[0] && commercialRows[0].quota_type === 'pro')
+      || Number(row.reserved_results) > 0 || Number(row.reserved_api_calls) > 0
+      || BigInt(String(row.reserved_cost_micro_usd || 0)) > 0n;
+    const financialProof = await providerUsageService.getSearchReservationProof(client, {
+      userId: row.user_id, searchId: row.search_id, providerCode: 'tomtom',
+      required: financialRequired,
+      expected: savedFinancial ? savedFinancial.reserve
+        : (metadata.financial_identity === 'verified' && row.period_start ? {
+        periodStart: row.period_start,
+        reservedResults: row.reserved_results,
+        reservedCostMicroUsd: row.reserved_cost_micro_usd,
+        reservedApiCalls: row.reserved_api_calls,
+      } : null),
+    });
+    if (!commercialRows[0] || commercialRows[0].status !== 'pending_remote') {
+      financialProof.ok = false;
+      financialProof.status = 'unverified';
+      financialProof.reason = 'commercial_quota_hold_not_pending_remote';
+    }
+    const savedGlobal = metadata.global || filters.globalTomTom
+      || ((Array.isArray(filters.reservations) ? filters.reservations : [])
+        .find((entry) => entry && entry.code === 'tomtom' && entry.reserve)?.reserve?.global)
+      || null;
+    const globalRequired = savedGlobal && savedGlobal.unlimited === true
+      ? false
+      : !!(savedGlobal || (Array.isArray(filters.allowedProviders) && filters.allowedProviders.includes('tomtom')));
+    const globalProof = await providerUsageService.getGlobalTomTomReservationProof(client, {
+      userId: row.user_id, searchId: row.search_id,
+      required: globalRequired, expected: savedGlobal,
+    });
+
+    let integrityFailure = !financialProof.ok ? {
+      field: 'financial_identity', reason: financialProof.reason || 'financial_identity_unverified',
+    } : (!globalProof.ok ? {
+      field: 'global_identity', reason: globalProof.reason || 'global_identity_unverified',
+    } : null);
+    if (metadata.financial_identity === 'unverified' && financialProof.status !== 'verified') {
+      integrityFailure ||= { field: 'financial_identity', reason: metadata.financial_identity_reason || 'financial_identity_unverified' };
+    }
+    if (metadata.global_identity === 'unverified' && globalProof.status !== 'verified') {
+      integrityFailure ||= { field: 'global_identity', reason: metadata.global_identity_reason || 'global_identity_unverified' };
+    }
+    if (integrityFailure) {
+      const errCode = integrityFailure.field === 'financial_identity'
+        ? 'TOMTOM_FINANCIAL_IDENTITY_UNVERIFIED' : 'TOMTOM_GLOBAL_IDENTITY_UNVERIFIED';
+      await client.query(
+        `UPDATE pending_remote_executions SET
+           metadata=COALESCE(metadata,'{}'::jsonb) || $2::jsonb,
+           last_error=$3, updated_at=clock_timestamp()
+         WHERE id=$1 AND status='intervention'`,
+        [id, JSON.stringify({ [integrityFailure.field]: 'unverified', [`${integrityFailure.field}_reason`]: integrityFailure.reason }),
+          `quota_integrity_unverified:${integrityFailure.field}:${integrityFailure.reason}`]
+      );
+      await client.query('COMMIT');
+      transactionCommitted = true;
+      const err = new Error(`Resolução bloqueada: ${integrityFailure.field} não pôde ser comprovada.`);
+      err.code = errCode;
+      throw err;
+    }
+
+    const financialReserve = financialProof.status === 'verified' ? financialProof.reservation : null;
+    const globalReserve = globalProof.status === 'verified' ? globalProof.reservation : null;
+    if (financialReserve) {
+      await client.query(
+        `UPDATE pending_remote_executions SET period_start=$2,
+           reserved_results=$3,reserved_cost_micro_usd=$4,reserved_api_calls=$5,
+           unit_cost_micro_usd=$6,fixed_execution_cost_micro_usd=$7,
+           include_fixed_cost=$8,pricing_version=$9,
+           metadata=COALESCE(metadata,'{}'::jsonb) || '{"financial_identity":"verified"}'::jsonb,
+           updated_at=clock_timestamp()
+         WHERE id=$1 AND status='intervention'`,
+        [id, financialReserve.periodStart, financialReserve.reservedResults,
+          financialReserve.reservedCostMicroUsd, financialReserve.reservedApiCalls,
+          financialReserve.unitCostMicroUsd, financialReserve.fixedExecutionCostMicroUsd,
+          financialReserve.includeFixedCost, financialReserve.pricingVersion]
+      );
+      row.period_start = financialReserve.periodStart;
+      row.reserved_results = financialReserve.reservedResults;
+      row.reserved_cost_micro_usd = financialReserve.reservedCostMicroUsd;
+      row.reserved_api_calls = financialReserve.reservedApiCalls;
+      row.unit_cost_micro_usd = financialReserve.unitCostMicroUsd;
+      row.fixed_execution_cost_micro_usd = financialReserve.fixedExecutionCostMicroUsd;
+      row.include_fixed_cost = financialReserve.includeFixedCost;
+    } else {
+      await client.query(
+        `UPDATE pending_remote_executions SET period_start=NULL,
+           reserved_results=0,reserved_cost_micro_usd=0,reserved_api_calls=0,
+           metadata=COALESCE(metadata,'{}'::jsonb) || '{"financial_identity":"not_applicable"}'::jsonb,
+           updated_at=clock_timestamp()
+         WHERE id=$1 AND status='intervention'`, [id]
+      );
+      row.period_start = null;
+      row.reserved_results = 0;
+      row.reserved_cost_micro_usd = '0';
+      row.reserved_api_calls = 0;
+    }
+    if (globalReserve) {
+      metadata.global = globalReserve;
+      metadata.global_identity = 'verified';
+    } else {
+      metadata.global = globalProof.status === 'not_applicable' ? { unlimited: true, reservedCalls: 0 } : null;
+      metadata.global_identity = 'not_applicable';
+    }
+    await client.query(
+      `UPDATE pending_remote_executions SET metadata=COALESCE(metadata,'{}'::jsonb) || $2::jsonb,
+         updated_at=clock_timestamp() WHERE id=$1 AND status='intervention'`,
+      [id, JSON.stringify({ global: metadata.global, global_identity: metadata.global_identity })]
+    );
     if (resolution.action === 'confirm_sent') {
       if (Number(row.reserved_results) > 0 || Number(row.reserved_api_calls) > 0
         || BigInt(String(row.reserved_cost_micro_usd || 0)) > 0n) await providerUsageService.commit({
@@ -142,9 +265,12 @@ async function resolveTomTomIntervention({ id, actorUserId, input }) {
         resolution.evidence, resolution.actualResults, resolution.actualCostMicroUsd]
     );
     await client.query('COMMIT');
+    transactionCommitted = true;
     return { ok: true, replayed: false, status: newStatus };
   } catch (err) {
-    try { await client.query('ROLLBACK'); } catch (_) {}
+    if (!transactionCommitted) {
+      try { await client.query('ROLLBACK'); } catch (_) {}
+    }
     throw err;
   } finally { client.release(); }
 }
