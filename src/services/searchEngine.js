@@ -359,6 +359,7 @@ function normalizeProviderResult(raw) {
   if (raw.runId) out.runId = String(raw.runId);
   if (raw.snapshotId) out.snapshotId = String(raw.snapshotId);
   if (raw.pendingRemote != null) out.pendingRemote = Boolean(raw.pendingRemote);
+  if (raw.requestSent != null) out.requestSent = Boolean(raw.requestSent);
   return out;
 }
 

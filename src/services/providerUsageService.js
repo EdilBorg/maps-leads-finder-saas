@@ -171,7 +171,7 @@ async function reserve({
 async function commit({
   userId, providerCode, periodStart,
   reservedResults, reservedCostMicroUsd, reservedApiCalls = 0,
-  actualResults, actualApiCalls = 0, includeFixedCost = false,
+  actualResults, actualApiCalls = 0, includeFixedCost = false, actualCostMicroUsd = null,
   searchId = null, idempotencyKey = null, client: externalClient,
   pendingRemote = false,
   // Immutable pricing snapshot from the reserve event — must be used when present
@@ -210,7 +210,7 @@ async function commit({
       pricingVersion = pricing.pricingVersion;
     }
 
-    const actualCost = BigInt(actualResults) * unitCost
+    const actualCost = (actualCostMicroUsd != null) ? BigInt(actualCostMicroUsd) : (BigInt(actualResults) * unitCost)
       + (includeFixedCost ? fixedCost : 0n);
     const reservedCost = toBigIntSafe(reservedCostMicroUsd);
 
@@ -329,9 +329,10 @@ async function release({
  * (maxCallsPerPeriod = 0) rather than unlimited. Only an explicit null in
  * system_settings means unlimited.
  */
-async function getTomTomGlobalConfig() {
+async function getTomTomGlobalConfig(client = null) {
   try {
-    const { rows } = await getPool().query(`SELECT value FROM system_settings WHERE key = 'tomtom_global_quota'`);
+    const db = client || getPool();
+    const { rows } = await db.query(`SELECT value FROM system_settings WHERE key = 'tomtom_global_quota'`);
     if (!rows[0] || rows[0].value == null) {
       // No row → treat as unlimited only when explicitly configured that way elsewhere;
       // default seed has null, which is intentional unlimited until admin sets a value.
@@ -361,6 +362,10 @@ async function getTomTomGlobalConfig() {
       periodMode,
     };
   } catch (err) {
+    // A failed query on a caller-owned transaction aborts that transaction;
+    // propagate the failure so its owner rolls back instead of treating it as
+    // an ordinary exhausted-quota result.
+    if (client) throw err;
     // DB unavailable / query error → fail closed (deny further calls)
     return { maxCallsPerPeriod: 0, periodDays: 30, configError: true, errorMessage: err.message };
   }
@@ -389,13 +394,19 @@ function globalPeriodWindow(periodDays, now = new Date(), periodMode = null) {
   };
 }
 
-async function reserveGlobalTomTomCalls(calls, { searchId = null, userId = null, idempotencyKey = null } = {}) {
+async function reserveGlobalTomTomCalls(calls, options = {}) {
+  const {
+    searchId = null,
+    userId = null,
+    idempotencyKey = null,
+    client: externalClient = null,
+  } = options || {};
   if (!Number.isFinite(calls) || calls < 0 || !Number.isInteger(calls)) {
     const err = new Error('calls must be a non-negative integer');
     err.code = 'VALIDATION';
     throw err;
   }
-  const cfg = await getTomTomGlobalConfig();
+  const cfg = await getTomTomGlobalConfig(externalClient);
   if (cfg.maxCallsPerPeriod == null) {
     return { ok: true, unlimited: true, reservedCalls: calls };
   }
@@ -408,14 +419,15 @@ async function reserveGlobalTomTomCalls(calls, { searchId = null, userId = null,
     throw err;
   }
   const window = globalPeriodWindow(cfg.periodDays, new Date(), cfg.periodMode || null);
-  const client = await getPool().connect();
+  const ownClient = !externalClient;
+  const client = externalClient || await getPool().connect();
   try {
-    await client.query('BEGIN');
+    if (ownClient) await client.query('BEGIN');
     const existing = await client.query(
       `SELECT * FROM provider_global_usage_events WHERE idempotency_key = $1`, [idempotencyKey]
     );
     if (existing.rows[0]) {
-      await client.query('COMMIT');
+      if (ownClient) await client.query('COMMIT');
       return {
         ok: true,
         replayed: true,
@@ -437,7 +449,7 @@ async function reserveGlobalTomTomCalls(calls, { searchId = null, userId = null,
     const row = rows[0];
     const committed = row.calls_used + row.calls_reserved;
     if (committed + calls > cfg.maxCallsPerPeriod) {
-      await client.query('ROLLBACK');
+      if (ownClient) await client.query('ROLLBACK');
       return { ok: false, reason: 'GLOBAL_TOMTOM_LIMIT', remaining: Math.max(0, cfg.maxCallsPerPeriod - committed) };
     }
     await client.query(
@@ -451,13 +463,15 @@ async function reserveGlobalTomTomCalls(calls, { searchId = null, userId = null,
        ) VALUES ('tomtom','reserve',$1,$2,$3,$4,$5,$6::jsonb)`,
       [window.periodStart, calls, searchId, userId, idempotencyKey, JSON.stringify({ periodEnd: window.periodEnd })]
     );
-    await client.query('COMMIT');
+    if (ownClient) await client.query('COMMIT');
     return { ok: true, reservedCalls: calls, periodStart: window.periodStart, periodEnd: window.periodEnd, idempotencyKey };
   } catch (err) {
-    try { await client.query('ROLLBACK'); } catch (_) {}
+    if (ownClient) {
+      try { await client.query('ROLLBACK'); } catch (_) {}
+    }
     throw err;
   } finally {
-    client.release();
+    if (ownClient) client.release();
   }
 }
 
