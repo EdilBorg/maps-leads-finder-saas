@@ -418,6 +418,11 @@ async function search(criteria, signalOrOpts) {
     const data = await withTimeout(
       async (sig) => {
         if (sig && sig.aborted) {
+          if (onRemoteStarted) {
+            // The durable intent was recorded before entering this callback;
+            // the abort check proves Discover was never invoked.
+            await onRemoteStarted({ providerCode: CODE, requestNotSent: true });
+          }
           const cancelled = new Error('TomTom search cancelled before Discover request');
           cancelled.code = 'CANCELLED';
           throw cancelled;

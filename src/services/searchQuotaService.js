@@ -250,10 +250,16 @@ async function resolvePendingRemoteQuota(client, { userId, searchId, sent }) {
 async function recoverOrphanedSearchQuotaHolds({ limit = 100 } = {}) {
   const pool = getPool();
   const { rows } = await pool.query(
-    `SELECT h.user_id, h.search_id
+    `SELECT h.user_id, h.search_id, h.user_id AS "userId", h.search_id AS "searchId"
      FROM search_quota_holds h
-     WHERE h.status = 'held' AND h.hold_expires_at <= NOW()
-     ORDER BY h.hold_expires_at ASC LIMIT $1`, [limit]
+     WHERE (h.status = 'held' AND h.hold_expires_at <= NOW())
+        OR (h.status = 'pending_remote' AND h.updated_at <= NOW() - INTERVAL '2 minutes'
+            AND NOT EXISTS (
+              SELECT 1 FROM pending_remote_executions r
+              WHERE r.user_id=h.user_id AND r.search_id=h.search_id
+                AND r.status IN ('pending','reconciling','intervention')
+            ))
+     ORDER BY COALESCE(h.hold_expires_at, h.updated_at) ASC LIMIT $1`, [limit]
   );
   const result = { checked: rows.length, committed: 0, released: 0, held: 0, failed: 0 };
   for (const candidate of rows) {
@@ -263,9 +269,11 @@ async function recoverOrphanedSearchQuotaHolds({ limit = 100 } = {}) {
       await lockUserForUpdate(client, candidate.user_id);
       await client.query(`SELECT id FROM searches WHERE id = $1 AND user_id = $2 FOR UPDATE`, [candidate.search_id, candidate.user_id]);
       const { rows: searches } = await client.query(
-        `SELECT status, providers_used FROM searches WHERE id = $1 AND user_id = $2`,
+        `SELECT status, providers_used, filters FROM searches WHERE id = $1 AND user_id = $2`,
         [candidate.search_id, candidate.user_id]
       );
+      await client.query('SELECT pg_advisory_xact_lock(hashtext($1::text), hashtext($2::text))',
+        [String(candidate.search_id), 'tomtom']);
       const { rows: activeRemote } = await client.query(
         `SELECT 1 FROM pending_remote_executions WHERE search_id = $1 AND user_id = $2
          AND status IN ('pending', 'reconciling', 'intervention') LIMIT 1`,
@@ -276,9 +284,42 @@ async function recoverOrphanedSearchQuotaHolds({ limit = 100 } = {}) {
         try { providers = JSON.parse(providers); } catch (_) { providers = []; }
       }
       if (!Array.isArray(providers)) providers = [];
+      let filters = searches[0] && searches[0].filters;
+      if (typeof filters === 'string') {
+        try { filters = JSON.parse(filters); } catch (_) { filters = {}; }
+      }
+      if (!filters || typeof filters !== 'object') filters = {};
       const state = classifyProviderState(providers);
       let transition;
-      if (activeRemote.length || state === 'pending_remote') {
+      if (activeRemote.length) {
+        transition = await markSearchQuotaPendingRemote(client, candidate);
+        result.held += transition.pendingRemote ? 1 : 0;
+      } else if (state === 'pending_remote') {
+        const tomtom = providers.find((provider) => provider && provider.code === 'tomtom'
+          && (provider.status === 'running' || provider.pendingRemote === true
+            || (provider.metrics && provider.metrics.pendingRemote === true)));
+        if (tomtom) {
+          const savedReservation = (Array.isArray(filters.reservations) ? filters.reservations : [])
+            .find((item) => item && item.code === 'tomtom' && item.reserve);
+          const financial = savedReservation && savedReservation.reserve || {};
+          const global = financial.global || filters.globalTomTom || null;
+          const reservation = {
+            ...financial,
+            periodStart: financial.periodStart || (global && global.periodStart) || new Date().toISOString(),
+            reservedResults: financial.reservedResults || 0,
+            reservedCostMicroUsd: financial.reservedCostMicroUsd || 0,
+            reservedApiCalls: financial.reservedApiCalls || 0,
+            global,
+          };
+          const quotaService = require('./quotaService');
+          await quotaService.markPendingRemote(candidate.user_id, candidate.search_id, 'tomtom', reservation, {
+            unknownRemote: true,
+            allowMissingId: true,
+            requestSent: !!(tomtom.requestSent || (tomtom.metrics && tomtom.metrics.requestSent)),
+            pendingRemote: true,
+            reason: 'orphaned_tomtom_outcome_unknown',
+          }, { client });
+        }
         transition = await markSearchQuotaPendingRemote(client, candidate);
         result.held += transition.pendingRemote ? 1 : 0;
       } else if (state === 'sent') {

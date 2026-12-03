@@ -72,6 +72,8 @@ describe('search quota PG integration', { skip: !RUN }, () => {
 
   after(async () => {
     if (!pool || !users.length) return;
+    await pool.query(`DELETE FROM tomtom_intervention_events WHERE actor_user_id=ANY($1::uuid[]) OR pending_remote_id IN (SELECT id FROM pending_remote_executions WHERE search_id=ANY($2::uuid[]))`, [users, searches]);
+    await pool.query(`DELETE FROM pending_remote_executions WHERE search_id=ANY($1::uuid[])`, [searches]);
     await pool.query(`DELETE FROM search_quota_holds WHERE user_id=ANY($1::uuid[])`, [users]);
     await pool.query(`DELETE FROM searches WHERE user_id=ANY($1::uuid[])`, [users]);
     await pool.query(`DELETE FROM subscriptions WHERE user_id=ANY($1::uuid[])`, [users]);
@@ -127,6 +129,88 @@ describe('search quota PG integration', { skip: !RUN }, () => {
     assert.equal(byId.get(sent), 'committed');
     assert.equal(byId.get(released), 'released');
     assert.equal(byId.get(uncertain), 'pending_remote');
+  });
+
+  it('recovery converts an orphaned TomTom hold into intervention and preserves global quota', async () => {
+    const userId = await makeUser();
+    const searchId = await makeSearch(userId);
+    const usageService = require('../src/services/providerUsageService');
+    let global;
+    let snapshot;
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const commercial = await quota.reserveSearchQuota(client, { userId, searchId, requestedLimit: 100 });
+      assert.equal(commercial.ok, true);
+      global = await usageService.reserveGlobalTomTomCalls(1, {
+        userId, searchId, idempotencyKey: `orphan-global:${searchId}`, client,
+      });
+      assert.equal(global.ok, true);
+      const { rows: usage } = await client.query(
+        `SELECT calls_used,calls_reserved FROM provider_global_usage WHERE provider_code='tomtom' AND period_start=$1`,
+        [global.periodStart]
+      );
+      snapshot = {
+        callsUsed: Number(usage[0].calls_used),
+        callsReserved: Number(usage[0].calls_reserved) - Number(global.reservedCalls),
+      };
+      await client.query(
+        `UPDATE searches SET providers_used=$3::jsonb, filters=$4::jsonb WHERE id=$1 AND user_id=$2`,
+        [searchId, userId, JSON.stringify([{ code: 'tomtom', status: 'running', metrics: { apiCalls: 0 } }]),
+          JSON.stringify({ quotaMode: 'trial', globalTomTom: global, reservations: [] })]
+      );
+      await client.query('COMMIT');
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally { client.release(); }
+
+    try {
+      await pool.query(`UPDATE search_quota_holds SET hold_expires_at=NOW()-INTERVAL '1 minute' WHERE search_id=$1`, [searchId]);
+      const { rows: beforeRecovery } = await pool.query(
+        `SELECT h.status,h.hold_expires_at,s.providers_used,s.filters FROM search_quota_holds h JOIN searches s ON s.id=h.search_id WHERE h.search_id=$1`,
+        [searchId]
+      );
+      assert.equal(beforeRecovery[0].status, 'held');
+      assert.equal(quota.classifyProviderState(beforeRecovery[0].providers_used), 'pending_remote');
+      const recovered = await quota.recoverOrphanedSearchQuotaHolds({ limit: 10000 });
+      const afterRecovery = await pool.query(
+        `SELECT h.status,EXISTS(SELECT 1 FROM pending_remote_executions r WHERE r.search_id=h.search_id AND r.status='intervention') AS intervention FROM search_quota_holds h WHERE h.search_id=$1`,
+        [searchId]
+      );
+      assert.equal(recovered.held >= 1 && afterRecovery.rows[0].intervention, true,
+        `recovery result=${JSON.stringify(recovered)} state=${JSON.stringify(afterRecovery.rows[0])}`);
+      const { rows: remote } = await pool.query(
+        `SELECT id,status,metadata FROM pending_remote_executions WHERE user_id=$1 AND search_id=$2 AND provider_code='tomtom'`,
+        [userId, searchId]
+      );
+      assert.equal(remote[0].status, 'intervention');
+      assert.equal(remote[0].metadata.unknownRemote, true);
+      const { rows: commercial } = await pool.query(`SELECT status FROM search_quota_holds WHERE search_id=$1`, [searchId]);
+      assert.equal(commercial[0].status, 'pending_remote');
+      const { rows: globalAfterRecovery } = await pool.query(
+        `SELECT calls_used,calls_reserved FROM provider_global_usage WHERE provider_code='tomtom' AND period_start=$1`,
+        [global.periodStart]
+      );
+      assert.equal(Number(globalAfterRecovery[0].calls_used), snapshot.callsUsed);
+      assert.equal(Number(globalAfterRecovery[0].calls_reserved), snapshot.callsReserved + 1);
+      await require('../src/services/tomtomInterventionService').resolveTomTomIntervention({
+        id: remote[0].id, actorUserId: userId,
+        input: { action: 'confirm_not_sent', evidenceType: 'request_trace', evidence: 'Recovery test proves no Discover request was issued.' },
+      });
+      const { rows: globalAfterResolution } = await pool.query(
+        `SELECT calls_used,calls_reserved FROM provider_global_usage WHERE provider_code='tomtom' AND period_start=$1`,
+        [global.periodStart]
+      );
+      assert.equal(Number(globalAfterResolution[0].calls_used), snapshot.callsUsed);
+      assert.equal(Number(globalAfterResolution[0].calls_reserved), snapshot.callsReserved);
+    } finally {
+      await pool.query(`DELETE FROM provider_global_usage_events WHERE search_id=$1`, [searchId]);
+      if (global && snapshot) await pool.query(
+        `UPDATE provider_global_usage SET calls_used=$2,calls_reserved=$3 WHERE provider_code='tomtom' AND period_start=$1`,
+        [global.periodStart, snapshot.callsUsed, snapshot.callsReserved]
+      );
+    }
   });
 
   it('reserves Pro units in the active anchored cycle and keeps prior-cycle usage separate', async () => {

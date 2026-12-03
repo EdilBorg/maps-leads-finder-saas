@@ -9,6 +9,7 @@ describe('TomTom intervention PostgreSQL', { skip: !RUN }, () => {
   let planId;
   const users = [];
   const searches = [];
+  let globalSnapshot = null;
 
   async function fixture({ deferredIntervention = false } = {}) {
     const { rows: usersRows } = await pool.query(
@@ -49,7 +50,7 @@ describe('TomTom intervention PostgreSQL', { skip: !RUN }, () => {
       });
       assert.equal(global.ok, true);
     const globalBefore = await client.query(
-      `SELECT calls_used FROM provider_global_usage WHERE provider_code='tomtom' AND period_start=$1`, [global.periodStart]
+      `SELECT calls_used,calls_reserved FROM provider_global_usage WHERE provider_code='tomtom' AND period_start=$1`, [global.periodStart]
     );
       financial = await usageService.reserve({
         userId, providerCode: 'tomtom', periodStart: period.periodStart, periodEnd: period.periodEnd,
@@ -58,15 +59,12 @@ describe('TomTom intervention PostgreSQL', { skip: !RUN }, () => {
         limits: { maxResults: null, maxCostMicroUsd: null, maxApiCalls: null }, client,
       });
       assert.equal(financial.ok, true);
-      await quota.markSearchQuotaPendingRemote(client, { userId, searchId });
       const reserve = { ...financial, periodStart: period.periodStart, periodEnd: period.periodEnd, global };
-      await quotaService.markPendingRemote(userId, searchId, 'tomtom', reserve, {
-        unknownRemote: true, allowMissingId: true, requestSent: true, pendingRemote: true,
-        deferredIntervention,
-        reason: 'test_timeout_after_send',
-      }, { client });
       await client.query('COMMIT');
-      return { userId, searchId, period, reserve, globalUsedBefore: Number(globalBefore.rows[0].calls_used) };
+      await quotaService.persistTomTomIntent({ userId, searchId, reservation: reserve, commercialHold: true });
+      return { userId, searchId, period, reserve,
+        globalUsedBefore: Number(globalBefore.rows[0].calls_used),
+        globalReservedBefore: Number(globalBefore.rows[0].calls_reserved) };
     } catch (err) {
       await client.query('ROLLBACK');
       throw err;
@@ -77,6 +75,11 @@ describe('TomTom intervention PostgreSQL', { skip: !RUN }, () => {
     assertSafeTestDatabase();
     pool = require('../src/db/pool').getPool();
     await require('./helpers/applyMigrationsOnce').applyMigrationsOnce(pool);
+    const periodStart = new Date(Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth(), 1));
+    const { rows: globalRows } = await pool.query(
+      `SELECT calls_used,calls_reserved FROM provider_global_usage WHERE provider_code='tomtom' AND period_start=$1`, [periodStart]
+    );
+    globalSnapshot = { periodStart, row: globalRows[0] || null };
     const { rows } = await pool.query(`SELECT id FROM plans WHERE LOWER(name)='pro' LIMIT 1`);
     planId = rows[0] && rows[0].id;
     assert.ok(planId);
@@ -92,6 +95,12 @@ describe('TomTom intervention PostgreSQL', { skip: !RUN }, () => {
     await pool.query(`DELETE FROM searches WHERE id=ANY($1::uuid[])`, [searches]);
     await pool.query(`DELETE FROM subscriptions WHERE user_id=ANY($1::uuid[])`, [users]);
     await pool.query(`DELETE FROM users WHERE id=ANY($1::uuid[])`, [users]);
+    if (globalSnapshot.row) {
+      await pool.query(`UPDATE provider_global_usage SET calls_used=$2,calls_reserved=$3 WHERE provider_code='tomtom' AND period_start=$1`,
+        [globalSnapshot.periodStart, globalSnapshot.row.calls_used, globalSnapshot.row.calls_reserved]);
+    } else {
+      await pool.query(`DELETE FROM provider_global_usage WHERE provider_code='tomtom' AND period_start=$1`, [globalSnapshot.periodStart]);
+    }
   });
 
   it('confirmation commits commercial, per-user provider, and global ledgers exactly once', async () => {
@@ -115,7 +124,7 @@ describe('TomTom intervention PostgreSQL', { skip: !RUN }, () => {
     assert.equal(Number(providerRows[0].api_calls_reserved), 0);
     assert.equal(Number(providerRows[0].api_calls_used), 1);
     const { rows: globalRows } = await pool.query(`SELECT calls_reserved,calls_used FROM provider_global_usage WHERE provider_code='tomtom' AND period_start=$1`, [f.reserve.global.periodStart]);
-    assert.equal(Number(globalRows[0].calls_reserved), 0);
+    assert.equal(Number(globalRows[0].calls_reserved), f.globalReservedBefore - Number(f.reserve.global.reservedCalls || 0));
     assert.equal(Number(globalRows[0].calls_used), f.globalUsedBefore + 1);
     const { rows: audit } = await pool.query(`SELECT action,actor_user_id,evidence,new_status FROM tomtom_intervention_events WHERE pending_remote_id=$1`, [pending[0].id]);
     assert.equal(audit.length, 1);
@@ -146,19 +155,21 @@ describe('TomTom intervention PostgreSQL', { skip: !RUN }, () => {
     assert.equal(Number(providerRows[0].api_calls_reserved), 0);
     assert.equal(Number(providerRows[0].api_calls_used), 0);
     const { rows: globalRows } = await pool.query(`SELECT calls_reserved,calls_used FROM provider_global_usage WHERE provider_code='tomtom' AND period_start=$1`, [f.reserve.global.periodStart]);
-    assert.equal(Number(globalRows[0].calls_reserved), 0);
+    assert.equal(Number(globalRows[0].calls_reserved), f.globalReservedBefore - Number(f.reserve.global.reservedCalls || 0));
     assert.equal(Number(globalRows[0].calls_used), f.globalUsedBefore);
   });
 
-  it('parks an orphaned TomTom request for intervention without reconciling or releasing it', async () => {
-    const f = await fixture({ deferredIntervention: true });
+  it('persists TomTom intent before send and never claims it for polling', async () => {
+    const f = await fixture();
     const { rows } = await pool.query(
       `SELECT id,status FROM pending_remote_executions WHERE search_id=$1 AND provider_code='tomtom'`, [f.searchId]
     );
-    assert.equal(rows[0].status, 'pending');
-    await pool.query(
-      `UPDATE pending_remote_executions SET created_at=NOW()-INTERVAL '3 minutes' WHERE id=$1`, [rows[0].id]
-    );
+    assert.equal(rows[0].status, 'intervention');
+    const initialMetadata = await pool.query(`SELECT metadata FROM pending_remote_executions WHERE id=$1`, [rows[0].id]);
+    assert.equal(initialMetadata.rows[0].metadata.requestSent, false);
+    await require('../src/services/quotaService').markTomTomRequestSent(f.userId, f.searchId);
+    const metadata = await pool.query(`SELECT metadata FROM pending_remote_executions WHERE id=$1`, [rows[0].id]);
+    assert.equal(metadata.rows[0].metadata.requestSent, true);
     const acquired = await require('../src/services/pendingRemoteReconciler').acquireBatch();
     assert.equal(acquired.some((r) => String(r.id) === String(rows[0].id)), false);
     const state = await pool.query(
@@ -180,5 +191,122 @@ describe('TomTom intervention PostgreSQL', { skip: !RUN }, () => {
         evidence: 'Test harness records that this test request was not issued.',
       },
     });
+  });
+
+  it('keeps the reservation protected if the process stops before the sent marker', async () => {
+    const f = await fixture();
+    const { rows } = await pool.query(
+      `SELECT id,status,metadata FROM pending_remote_executions WHERE search_id=$1 AND provider_code='tomtom'`, [f.searchId]
+    );
+    assert.equal(rows[0].status, 'intervention');
+    assert.equal(rows[0].metadata.requestSent, false);
+    const acquired = await require('../src/services/pendingRemoteReconciler').acquireBatch();
+    assert.equal(acquired.some((r) => String(r.id) === String(rows[0].id)), false);
+    const financial = await pool.query(
+      `SELECT api_calls_reserved FROM provider_usage WHERE user_id=$1 AND provider_code='tomtom' AND period_start=$2`,
+      [f.userId, f.period.periodStart]
+    );
+    assert.equal(Number(financial.rows[0].api_calls_reserved), 1);
+    const global = await pool.query(
+      `SELECT calls_reserved FROM provider_global_usage WHERE provider_code='tomtom' AND period_start=$1`,
+      [f.reserve.global.periodStart]
+    );
+    assert.equal(Number(global.rows[0].calls_reserved), f.globalReservedBefore);
+    await require('../src/services/tomtomInterventionService').resolveTomTomIntervention({
+      id: rows[0].id, actorUserId: f.userId,
+      input: {
+        action: 'confirm_not_sent', evidenceType: 'request_trace',
+        evidence: 'Test process stopped before invoking the HTTP provider.',
+      },
+    });
+  });
+
+  it('keeps the intent and reservations if persisting the sent marker fails', async () => {
+    const f = await fixture();
+    const suffix = `${Date.now()}_${Math.floor(Math.random() * 1000000)}`;
+    const fn = `test_fail_tomtom_sent_${suffix}`;
+    const trigger = `test_fail_tomtom_sent_trigger_${suffix}`;
+    await pool.query(`CREATE FUNCTION public.${fn}() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN
+        IF NEW.metadata->>'requestSent' = 'true' THEN RAISE EXCEPTION 'injected marker persistence failure'; END IF;
+        RETURN NEW;
+      END $$`);
+    try {
+      await pool.query(`CREATE TRIGGER ${trigger} BEFORE UPDATE ON pending_remote_executions FOR EACH ROW EXECUTE FUNCTION public.${fn}()`);
+      await assert.rejects(
+        require('../src/services/quotaService').markTomTomRequestSent(f.userId, f.searchId),
+        /injected marker persistence failure/
+      );
+      const { rows } = await pool.query(
+        `SELECT status,metadata FROM pending_remote_executions WHERE search_id=$1 AND provider_code='tomtom'`, [f.searchId]
+      );
+      assert.equal(rows[0].status, 'intervention');
+      assert.equal(rows[0].metadata.requestSent, false);
+      const financial = await pool.query(
+        `SELECT api_calls_reserved FROM provider_usage WHERE user_id=$1 AND provider_code='tomtom' AND period_start=$2`,
+        [f.userId, f.period.periodStart]
+      );
+      assert.equal(Number(financial.rows[0].api_calls_reserved), 1);
+    } finally {
+      await pool.query(`DROP TRIGGER IF EXISTS ${trigger} ON pending_remote_executions`);
+      await pool.query(`DROP FUNCTION IF EXISTS public.${fn}()`);
+    }
+  });
+
+  it('rejects contradictory concurrent resolutions without duplicate ledger events', async () => {
+    const f = await fixture();
+    const { rows } = await pool.query(
+      `SELECT id FROM pending_remote_executions WHERE search_id=$1 AND provider_code='tomtom'`, [f.searchId]
+    );
+    const service = require('../src/services/tomtomInterventionService');
+    const sent = service.resolveTomTomIntervention({
+      id: rows[0].id, actorUserId: f.userId,
+      input: { action: 'confirm_sent', evidenceType: 'provider_confirmation', evidence: 'Provider confirmed receipt.', actualResults: 0, actualCostMicroUsd: '0' },
+    });
+    const notSent = service.resolveTomTomIntervention({
+      id: rows[0].id, actorUserId: f.userId,
+      input: { action: 'confirm_not_sent', evidenceType: 'request_trace', evidence: 'Gateway proves no request.' },
+    });
+    const outcomes = await Promise.allSettled([sent, notSent]);
+    assert.equal(outcomes.filter((outcome) => outcome.status === 'fulfilled').length, 1);
+    const rejected = outcomes.find((outcome) => outcome.status === 'rejected');
+    assert.equal(rejected.reason.code, 'INTERVENTION_ALREADY_RESOLVED');
+    const { rows: audits } = await pool.query(`SELECT action FROM tomtom_intervention_events WHERE pending_remote_id=$1`, [rows[0].id]);
+    assert.equal(audits.length, 1);
+    const { rows: financial } = await pool.query(
+      `SELECT COUNT(*)::int AS events FROM provider_usage_events WHERE search_id=$1 AND provider_code='tomtom' AND event_type IN ('commit','release')`,
+      [f.searchId]
+    );
+    assert.equal(Number(financial[0].events), 1);
+  });
+
+  it('confirmed pre-send cancellation releases all three ledgers in one resolution', async () => {
+    const f = await fixture();
+    const service = require('../src/services/quotaService');
+    const result = await service.resolveTomTomNotSent({
+      userId: f.userId, searchId: f.searchId, reservation: f.reserve, commercialHold: true,
+    });
+    assert.equal(result.released, true);
+    const remote = await pool.query(`SELECT status FROM pending_remote_executions WHERE search_id=$1 AND provider_code='tomtom'`, [f.searchId]);
+    assert.equal(remote.rows[0].status, 'expired');
+    const commercial = await pool.query(`SELECT status FROM search_quota_holds WHERE search_id=$1`, [f.searchId]);
+    assert.equal(commercial.rows[0].status, 'released');
+    const financial = await pool.query(
+      `SELECT results_reserved,api_calls_reserved,api_calls_used FROM provider_usage WHERE user_id=$1 AND provider_code='tomtom' AND period_start=$2`,
+      [f.userId, f.period.periodStart]
+    );
+    assert.equal(Number(financial.rows[0].results_reserved), 0);
+    assert.equal(Number(financial.rows[0].api_calls_reserved), 0);
+    assert.equal(Number(financial.rows[0].api_calls_used), 0);
+    const global = await pool.query(
+      `SELECT calls_reserved,calls_used FROM provider_global_usage WHERE provider_code='tomtom' AND period_start=$1`,
+      [f.reserve.global.periodStart]
+    );
+    assert.equal(Number(global.rows[0].calls_reserved), f.globalReservedBefore - Number(f.reserve.global.reservedCalls || 0));
+    assert.equal(Number(global.rows[0].calls_used), f.globalUsedBefore);
+    const replay = await service.resolveTomTomNotSent({
+      userId: f.userId, searchId: f.searchId, reservation: f.reserve, commercialHold: true,
+    });
+    assert.equal(replay.released, false);
   });
 });

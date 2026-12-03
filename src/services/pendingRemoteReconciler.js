@@ -42,7 +42,7 @@ async function acquireBatch() {
     // park it for an operator; never send it through remote polling/release.
     await client.query(
       `UPDATE pending_remote_executions SET status = 'intervention',
-         next_attempt_at = clock_timestamp() + INTERVAL '100 years',
+         next_attempt_at = clock_timestamp(),
          last_error = COALESCE(last_error, 'tomtom_outcome_uncertain: manual evidence required'),
          metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object('intervention', TRUE, 'intervention_reason', 'tomtom_outcome_uncertain'),
          updated_at = clock_timestamp()
@@ -143,7 +143,7 @@ async function scheduleRetry(row, errorMessage) {
     `UPDATE pending_remote_executions SET
        status = $2,
        attempts = $3,
-       next_attempt_at = CASE WHEN $2 = 'intervention' THEN NOW() + INTERVAL '100 years' ELSE NOW() + ($4 || ' milliseconds')::interval END,
+       next_attempt_at = CASE WHEN $2 = 'intervention' THEN NOW() ELSE NOW() + ($4 || ' milliseconds')::interval END,
        last_error = $5,
        lease_owner = NULL,
        lease_expires_at = NULL,

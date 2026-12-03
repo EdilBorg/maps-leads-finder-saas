@@ -385,6 +385,35 @@ async function runSearchJob(ctx) {
         onRemoteStarted: async (info) => {
           const code = info && info.providerCode;
           const reservation = (ctx.quotaProviders || []).find((p) => p.code === code && p.allowed && p.reserve);
+          if (code === 'tomtom') {
+            const isTrial = ctx.quotaMode === 'trial' || !reservation || !reservation.reserve;
+            const tomtomReservation = isTrial
+              ? {
+                  periodStart: ctx.globalTomTomReserve && ctx.globalTomTomReserve.periodStart
+                    || new Date().toISOString(),
+                  reservedResults: 0, reservedCostMicroUsd: 0, reservedApiCalls: 0,
+                  global: ctx.globalTomTomReserve || null, trial: true,
+                }
+              : reservation.reserve;
+            if (info.beforeSend) {
+              await quotaService.persistTomTomIntent({
+                userId: ctx.userId, searchId: ctx.searchId, reservation: tomtomReservation,
+                commercialHold: !!ctx.quotaHoldId,
+              });
+              return;
+            }
+            if (info.requestSent) {
+              await quotaService.markTomTomRequestSent(ctx.userId, ctx.searchId);
+              return;
+            }
+            if (info.requestNotSent) {
+              await quotaService.resolveTomTomNotSent({
+                userId: ctx.userId, searchId: ctx.searchId, reservation: tomtomReservation,
+                commercialHold: !!ctx.quotaHoldId,
+              });
+              return;
+            }
+          }
           if (ctx.quotaHoldId) {
             const commercialClient = await pool.connect();
             try {
@@ -420,34 +449,6 @@ async function runSearchJob(ctx) {
           // Providers call this once immediately before sending, then (for
           // asynchronous providers) again after receiving a remote task id.
           if (info && info.beforeSend) return;
-          if (code === 'tomtom' && info && info.requestSent) {
-            const isTrial = ctx.quotaMode === 'trial' || !reservation || !reservation.reserve;
-            const tomtomReservation = isTrial
-              ? {
-                  periodStart: ctx.globalTomTomReserve && ctx.globalTomTomReserve.periodStart
-                    || new Date().toISOString(),
-                  reservedResults: 0,
-                  reservedCostMicroUsd: 0,
-                  reservedApiCalls: 0,
-                  global: ctx.globalTomTomReserve || null,
-                }
-              : reservation.reserve;
-            try {
-              await quotaService.markPendingRemote(ctx.userId, ctx.searchId, 'tomtom', tomtomReservation, {
-                requestSent: true,
-                pendingRemote: true,
-                unknownRemote: true,
-                allowMissingId: true,
-                deferredIntervention: true,
-                reason: 'tomtom_discover_request_started',
-              });
-            } catch (e) {
-              const err = new Error('Failed to persist TomTom Discover state after request start: ' + (e && e.message));
-              err.code = 'REMOTE_PERSIST_FAILED';
-              throw err;
-            }
-            return;
-          }
           if (!reservation || !reservation.reserve) {
             // Trial path: still track remote id for operational recovery without paid reservation
             if (ctx.quotaMode === 'trial' && (code === 'apify' || code === 'brightdata' || code === 'dataforseo')) {

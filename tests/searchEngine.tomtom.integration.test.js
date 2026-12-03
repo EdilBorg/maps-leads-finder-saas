@@ -9,7 +9,7 @@ const { executeSearch } = require('../src/services/searchEngine');
 
 const RUN = shouldRunDbIntegration();
 
-function mockTomTomFetch({ discoverFails = false, geocodeFails = false } = {}) {
+function mockTomTomFetch({ discoverFails = false, geocodeFails = false, beforeDiscover = null } = {}) {
   let discoverRequests = 0;
   global.fetch = async (url, init = {}) => {
     const u = String(url);
@@ -19,6 +19,7 @@ function mockTomTomFetch({ discoverFails = false, geocodeFails = false } = {}) {
     }
     if (u.includes('/places/discover')) {
       discoverRequests += 1;
+      if (beforeDiscover) await beforeDiscover();
       if (discoverFails) return { ok: false, status: 500, text: async () => 'server error' };
       return {
         ok: true,
@@ -140,7 +141,13 @@ describe('TomTom search service reconciliation in PostgreSQL', { skip: !RUN }, (
   }
 
   async function runFlow(userId, fetchOptions, searchLabel) {
-    const discoverRequests = mockTomTomFetch(fetchOptions);
+    let searchId = null;
+    const discoverRequests = mockTomTomFetch({
+      ...fetchOptions,
+      beforeDiscover: fetchOptions.beforeDiscover
+        ? () => fetchOptions.beforeDiscover(searchId)
+        : null,
+    });
     const { executeSearch: realExecuteSearch } = require('../src/services/searchEngine');
     let engineResult;
     const output = await searchService.runAndPersist({
@@ -151,6 +158,7 @@ describe('TomTom search service reconciliation in PostgreSQL', { skip: !RUN }, (
         providers: { dataforseo: emptyDataForSeo(), tomtom: require('../src/services/providers/tomtomProvider') },
       }, opts).then((result) => { engineResult = result; return result; }),
     });
+    searchId = output.searchId;
     return { output, engineResult, discoverRequests: discoverRequests() };
   }
 
@@ -186,6 +194,54 @@ describe('TomTom search service reconciliation in PostgreSQL', { skip: !RUN }, (
       const afterReplay = await usageFor(output.searchId);
       assert.equal(afterReplay.length, 1);
       assert.equal(Number(afterReplay[0].calls_used), Number(snapshot.row?.calls_used || 0) + 1, 'replaying the same operation must not double count');
+    } finally { await cleanup(userId, snapshot); }
+  });
+
+  it('persists remote intent and protects all reservations before invoking Discover HTTP', async () => {
+    const snapshot = await snapshotGlobalUsage();
+    const userId = await createUser();
+    let observedResolve;
+    let observedError = null;
+    const observed = new Promise((resolve) => { observedResolve = resolve; });
+    try {
+      const { output, discoverRequests } = await runFlow(userId, {
+        beforeDiscover: async (searchId) => {
+          try {
+            if (!searchId) {
+              const { rows } = await pool.query(
+                `SELECT id FROM searches WHERE user_id=$1 ORDER BY created_at DESC LIMIT 1`, [userId]
+              );
+              searchId = rows[0] && rows[0].id;
+            }
+            assert.ok(searchId, 'searchId must be assigned before the provider HTTP call');
+            const { rows: remote } = await pool.query(
+              `SELECT status,metadata FROM pending_remote_executions WHERE user_id=$1 AND search_id=$2 AND provider_code='tomtom'`,
+              [userId, searchId]
+            );
+            assert.equal(remote.length, 1);
+            assert.equal(remote[0].status, 'intervention');
+            assert.equal(remote[0].metadata.requestSent, false);
+            const { rows: commercial } = await pool.query(
+              `SELECT status FROM search_quota_holds WHERE user_id=$1 AND search_id=$2`, [userId, searchId]
+            );
+            assert.equal(commercial[0].status, 'pending_remote');
+            const { rows: global } = await pool.query(
+              `SELECT calls_reserved FROM provider_global_usage WHERE provider_code='tomtom' AND period_start=$1`, [snapshot.periodStart]
+            );
+            assert.equal(Number(global[0].calls_reserved), Number(snapshot.row?.calls_reserved || 0) + 1);
+            observedResolve();
+          } catch (err) { observedError = err; observedResolve(); throw err; }
+        },
+      }, `Maputo intent ${userId}`);
+      await observed;
+      if (observedError) throw observedError;
+      for (let attempt = 0; attempt < 40; attempt += 1) {
+        const { rows } = await pool.query(`SELECT status FROM searches WHERE id=$1`, [output.searchId]);
+        if (rows[0] && rows[0].status !== 'running') break;
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      assert.equal(discoverRequests, 1);
+      assert.ok(output.searchId);
     } finally { await cleanup(userId, snapshot); }
   });
 

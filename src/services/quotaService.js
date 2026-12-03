@@ -12,6 +12,7 @@ const subscriptionService = require('./subscriptionService');
 const leadQuotaService = require('./leadQuotaService');
 const searchQuotaService = require('./searchQuotaService');
 const providerUsageService = require('./providerUsageService');
+const { lockUserForUpdate } = require('./freeSearchHold');
 const { PROVIDER_MAX } = require('./searchEngine');
 const DATAFORSEO_DEPTH = require('./providers/dataForSeoProvider').DATAFORSEO_DEPTH;
 
@@ -425,6 +426,7 @@ async function markPendingRemote(userId, searchId, providerCode, reservation, me
     source: 'markPendingRemote',
     global: reservation.global || null,
     unknownRemote: !!unknownRemote,
+    requestSent: metrics.requestSent === true,
     reason: metrics.reason || (unknownRemote ? 'remote_id_missing' : null),
     metrics: {
       rawCount: metrics.rawCount,
@@ -460,10 +462,7 @@ async function markPendingRemote(userId, searchId, providerCode, reservation, me
          pricing_version, metadata, next_attempt_at, last_error
        ) VALUES (
          $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14::jsonb,
-         CASE WHEN $4 = 'intervention'
-           THEN clock_timestamp() + INTERVAL '100 years'
-           ELSE clock_timestamp()
-         END,
+         clock_timestamp(),
          CASE WHEN $4 = 'intervention'
            THEN 'remote_id_missing: reservation held for intervention'
            ELSE NULL
@@ -491,7 +490,7 @@ async function markPendingRemote(userId, searchId, providerCode, reservation, me
          next_attempt_at = CASE
            WHEN EXCLUDED.status = 'intervention'
              AND pending_remote_executions.external_run_id IS NULL
-             THEN clock_timestamp() + INTERVAL '100 years'
+             THEN clock_timestamp()
            WHEN pending_remote_executions.status = 'intervention'
              AND EXCLUDED.external_run_id IS NOT NULL
              THEN clock_timestamp()
@@ -562,6 +561,86 @@ async function markPendingRemote(userId, searchId, providerCode, reservation, me
   } finally {
     if (ownClient) client.release();
   }
+}
+
+/** Persist TomTom intent before Discover is invoked. Unknown Discover requests
+ * are parked directly in intervention because TomTom has no task/status API. */
+async function persistTomTomIntent({ userId, searchId, reservation, commercialHold = false }) {
+  const client = await getPool().connect();
+  try {
+    await client.query('BEGIN');
+    await lockUserForUpdate(client, userId);
+    const { rows: searches } = await client.query('SELECT status FROM searches WHERE id=$1 AND user_id=$2 FOR UPDATE', [searchId, userId]);
+    if (!searches[0] || searches[0].status !== 'running') {
+      const err = new Error('Search cancelled before external request'); err.code = 'CANCELLED'; throw err;
+    }
+    await client.query('SELECT pg_advisory_xact_lock(hashtext($1::text), hashtext($2::text))', [String(searchId), 'tomtom']);
+    if (commercialHold) {
+      const hold = await searchQuotaService.markSearchQuotaPendingRemote(client, { userId, searchId });
+      if (hold.skipped) { const err = new Error('Commercial search quota hold is no longer active'); err.code = 'CANCELLED'; throw err; }
+    }
+    const row = await markPendingRemote(userId, searchId, 'tomtom', reservation, {
+      unknownRemote: true, allowMissingId: true, requestSent: false,
+      reason: 'tomtom_discover_intent_persisted',
+    }, { client });
+    await client.query('COMMIT');
+    return row;
+  } catch (err) {
+    try { await client.query('ROLLBACK'); } catch (_) {}
+    throw err;
+  } finally { client.release(); }
+}
+
+async function markTomTomRequestSent(userId, searchId) {
+  const { rows } = await getPool().query(
+    `UPDATE pending_remote_executions SET
+       metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object('requestSent', TRUE, 'request_started_at', clock_timestamp()),
+       updated_at = clock_timestamp()
+     WHERE user_id=$1 AND search_id=$2 AND provider_code='tomtom'
+       AND status IN ('pending','intervention') AND external_run_id IS NULL
+     RETURNING id`, [userId, searchId]
+  );
+  if (!rows.length) { const err = new Error('TomTom intent row is missing'); err.code = 'REMOTE_PERSIST_FAILED'; throw err; }
+  return { ok: true, id: rows[0].id };
+}
+
+/** A provider callback proves Discover was not invoked; release all ledgers atomically. */
+async function resolveTomTomNotSent({ userId, searchId, reservation, commercialHold = false }) {
+  const client = await getPool().connect();
+  try {
+    await client.query('BEGIN');
+    await lockUserForUpdate(client, userId);
+    await client.query('SELECT pg_advisory_xact_lock(hashtext($1::text), hashtext($2::text))', [String(searchId), 'tomtom']);
+    const { rows } = await client.query(
+      `UPDATE pending_remote_executions SET status='expired', resolved_at=clock_timestamp(),
+         last_error='confirmed_not_sent', lease_owner=NULL, lease_expires_at=NULL, updated_at=clock_timestamp(),
+         metadata=COALESCE(metadata,'{}'::jsonb) || '{"confirmedNotSent":true}'::jsonb
+       WHERE user_id=$1 AND search_id=$2 AND provider_code='tomtom'
+         AND status IN ('pending','intervention') RETURNING id`, [userId, searchId]
+    );
+    if (rows.length && reservation) {
+      if (reservation.periodStart) await providerUsageService.release({
+        userId, providerCode: 'tomtom', periodStart: reservation.periodStart,
+        reservedResults: reservation.reservedResults || 0,
+        reservedCostMicroUsd: reservation.reservedCostMicroUsd || 0,
+        reservedApiCalls: reservation.reservedApiCalls || 0, searchId,
+        idempotencyKey: `release:${userId}:${searchId}:tomtom`, client, reason: 'confirmed_not_sent',
+      });
+      const global = reservation.global;
+      if (global && global.periodStart && !global.unlimited) await providerUsageService.releaseGlobalTomTomCalls(
+        global.periodStart, global.reservedCalls || 0,
+        { idempotencyKey: reservation.trial
+          ? `gcommit-trial:${userId}:${searchId}:tomtom`
+          : `grelease:${userId}:${searchId}:tomtom`, searchId, userId, client }
+      );
+    }
+    if (commercialHold) await searchQuotaService.releaseSearchQuota(client, { userId, searchId, reason: 'reconciled_not_sent' });
+    await client.query('COMMIT');
+    return { ok: true, released: rows.length > 0 };
+  } catch (err) {
+    try { await client.query('ROLLBACK'); } catch (_) {}
+    throw err;
+  } finally { client.release(); }
 }
 
 async function commitTrialGlobalTomTom(userId, searchId, globalReserve, metricsByProvider) {
@@ -1131,5 +1210,6 @@ module.exports = {
   findActivePendingRemote,
   TRIAL_MAX_LEADS, DEFAULT_PAID_LIMITS,
   authorizeAndReserve, commitProviderMetrics, commitTrialGlobalTomTom,
-  releaseAllReservations, markPendingRemote, resolvePendingRemoteAfterCommit, getClientQuotaView,
+  releaseAllReservations, markPendingRemote, resolvePendingRemoteAfterCommit,
+  persistTomTomIntent, markTomTomRequestSent, resolveTomTomNotSent, getClientQuotaView,
 };
