@@ -1,0 +1,156 @@
+/** PostgreSQL integration for commercial search quota. Requires an opted-in *_test database. */
+const { describe, it, before, after } = require('node:test');
+const assert = require('node:assert/strict');
+const { shouldRunDbIntegration, assertSafeTestDatabase } = require('./helpers/testDbGuard');
+
+const RUN = shouldRunDbIntegration();
+
+describe('search quota PG integration', { skip: !RUN }, () => {
+  let pool;
+  let quota;
+  let quotaService;
+  let proPlanId;
+  const users = [];
+  const searches = [];
+
+  async function makeUser({ legacy = false, pro = false } = {}) {
+    const email = `sq-pg-${Date.now()}-${Math.random().toString(36).slice(2, 8)}@example.test`;
+    const { rows } = legacy
+      ? await pool.query(
+        `INSERT INTO users (email,email_normalized,password_hash,name,free_search_granted_at)
+         VALUES ($1,$2,'x','Quota test',NULL) RETURNING id`, [email, email]
+      )
+      : await pool.query(
+        `INSERT INTO users (email,email_normalized,password_hash,name)
+         VALUES ($1,$2,'x','Quota test') RETURNING id`, [email, email]
+      );
+    const userId = rows[0].id;
+    users.push(userId);
+    if (pro) {
+      const start = new Date(Date.now() - 10 * 86400000);
+      const end = new Date(Date.now() + 20 * 86400000);
+      await pool.query(
+        `INSERT INTO subscriptions (user_id,plan_id,status,starts_at,ends_at,period_days)
+         VALUES ($1,$2,'active',$3,$4,30)`, [userId, proPlanId, start.toISOString(), end.toISOString()]
+      );
+    }
+    return userId;
+  }
+
+  async function makeSearch(userId) {
+    const { rows } = await pool.query(
+      `INSERT INTO searches (user_id,query,location,status) VALUES ($1,'q','loc','running') RETURNING id`, [userId]
+    );
+    searches.push(rows[0].id);
+    return rows[0].id;
+  }
+
+  async function reserve(userId, searchId, requestedLimit) {
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const result = await quota.reserveSearchQuota(client, { userId, searchId, requestedLimit });
+      await client.query('COMMIT');
+      return result;
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally { client.release(); }
+  }
+
+  before(async () => {
+    assertSafeTestDatabase();
+    const { applyMigrationsOnce } = require('./helpers/applyMigrationsOnce');
+    pool = require('../src/db/pool').getPool();
+    await applyMigrationsOnce(pool);
+    quota = require('../src/services/searchQuotaService');
+    quotaService = require('../src/services/quotaService');
+    const plan = await pool.query(`SELECT id FROM plans WHERE LOWER(name)='pro' LIMIT 1`);
+    proPlanId = plan.rows[0] && plan.rows[0].id;
+    assert.ok(proPlanId, 'migration 024 should preserve/configure the Pro plan');
+  });
+
+  after(async () => {
+    if (!pool || !users.length) return;
+    await pool.query(`DELETE FROM search_quota_holds WHERE user_id=ANY($1::uuid[])`, [users]);
+    await pool.query(`DELETE FROM searches WHERE user_id=ANY($1::uuid[])`, [users]);
+    await pool.query(`DELETE FROM subscriptions WHERE user_id=ANY($1::uuid[])`, [users]);
+    await pool.query(`DELETE FROM users WHERE id=ANY($1::uuid[])`, [users]);
+  });
+
+  it('grants exactly five one-time Free units to new accounts and none to legacy accounts', async () => {
+    const fresh = await makeUser();
+    const legacy = await makeUser({ legacy: true });
+    const ids = await Promise.all(Array.from({ length: 6 }, () => makeSearch(fresh)));
+    const outcomes = await Promise.all(ids.map((id, i) => reserve(fresh, id, 100)));
+    assert.equal(outcomes.filter((x) => x.ok).length, 5);
+    assert.equal(outcomes.filter((x) => !x.ok).length, 1);
+    const legacySearch = await makeSearch(legacy);
+    assert.equal((await reserve(legacy, legacySearch, 100)).ok, false);
+    const used = await quota.getQuotaUsage(fresh, 'free');
+    assert.equal(used.reserved, 5);
+    const view = await quotaService.getClientQuotaView(fresh);
+    assert.equal(view.usage.searchesUsed, 0);
+    assert.equal(view.usage.searchesReserved, 5);
+    assert.equal(view.usage.searchesAvailable, 0);
+  });
+
+  it('serializes concurrent reservations and replays one search idempotently', async () => {
+    const userId = await makeUser();
+    const ids = await Promise.all(Array.from({ length: 7 }, () => makeSearch(userId)));
+    const outcomes = await Promise.all(ids.map((id) => reserve(userId, id, 500)));
+    assert.equal(outcomes.filter((x) => x.ok).length, 2);
+    const existing = ids[outcomes.findIndex((x) => x.ok)];
+    const replay = await reserve(userId, existing, 500);
+    assert.equal(replay.ok, true);
+    assert.equal(replay.replayed, true);
+    assert.equal((await quota.getQuotaUsage(userId, 'free')).reserved, 4);
+  });
+
+  it('consumes confirmed sends, releases proven pre-send failures, and retains uncertain sends', async () => {
+    const userId = await makeUser();
+    const sent = await makeSearch(userId);
+    const released = await makeSearch(userId);
+    const uncertain = await makeSearch(userId);
+    for (const id of [sent, released, uncertain]) await reserve(userId, id, 100);
+    const c = await pool.connect();
+    try {
+      await c.query('BEGIN');
+      await quota.settleSearchQuota(c, { userId, searchId: sent, providers: [{ requestSent: true }] });
+      await quota.settleSearchQuota(c, { userId, searchId: released, providers: [] });
+      await quota.settleSearchQuota(c, { userId, searchId: uncertain, providers: [{ status: 'running' }] });
+      await c.query('COMMIT');
+    } catch (err) { await c.query('ROLLBACK'); throw err; }
+    finally { c.release(); }
+    const { rows } = await pool.query(`SELECT search_id,status FROM search_quota_holds WHERE search_id=ANY($1::uuid[])`, [[sent, released, uncertain]]);
+    const byId = new Map(rows.map((r) => [r.search_id, r.status]));
+    assert.equal(byId.get(sent), 'committed');
+    assert.equal(byId.get(released), 'released');
+    assert.equal(byId.get(uncertain), 'pending_remote');
+  });
+
+  it('reserves Pro units in the active anchored cycle and keeps prior-cycle usage separate', async () => {
+    const userId = await makeUser({ legacy: true, pro: true });
+    const now = new Date();
+    const start = new Date(now.getTime() - 40 * 86400000);
+    const priorStart = start.toISOString();
+    const searchId = await makeSearch(userId);
+    await pool.query(
+      `INSERT INTO search_quota_holds (user_id,search_id,quota_type,period_start,period_end,requested_limit,units,status,idempotency_key,committed_at)
+       VALUES ($1,$2,'pro',$3,$4,500,2,'committed',$5,NOW())`,
+      [userId, searchId, priorStart, new Date(start.getTime() + 30 * 86400000).toISOString(), `prior-${searchId}`]
+    );
+    const currentSearch = await makeSearch(userId);
+    const result = await reserve(userId, currentSearch, 500);
+    assert.equal(result.ok, true);
+    assert.equal(result.planLimit, 30);
+    assert.notEqual(result.hold.period_start, priorStart);
+    const usage = await quota.getQuotaUsage(userId, 'pro', result.hold.period_start);
+    assert.equal(usage.reserved, 2);
+    assert.equal(usage.used, 0);
+    const view = await quotaService.getClientQuotaView(userId);
+    assert.equal(view.usage.searchesLimit, 30);
+    assert.equal(view.usage.searchesReserved, 2);
+    assert.equal(view.usage.searchesAvailable, 28);
+  });
+});

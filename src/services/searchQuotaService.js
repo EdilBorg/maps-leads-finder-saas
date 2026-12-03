@@ -1,0 +1,324 @@
+'use strict';
+
+/** Commercial quota in search units. Provider finances remain in providerUsageService. */
+const { lockUserForUpdate } = require('./freeSearchHold');
+const subscriptionService = require('./subscriptionService');
+
+const FREE_SEARCH_UNITS = 5;
+const PRO_SEARCH_UNITS = 30;
+const ALLOWED_SEARCH_LIMITS = Object.freeze([100, 200, 300, 400, 500]);
+function getPool() { return require('../db/pool').getPool(); }
+
+function calculateSearchUnits(requestedLimit) {
+  const limit = Number(requestedLimit);
+  if (!Number.isInteger(limit) || limit < 100 || limit > 500) {
+    const err = new Error('Limite inválido. Usa um valor entre 100 e 500.');
+    err.code = 'VALIDATION';
+    throw err;
+  }
+  return limit <= 300 ? 1 : 2;
+}
+
+function validateSearchLimit(requestedLimit) {
+  const limit = Number(requestedLimit);
+  if (!Number.isInteger(limit) || !ALLOWED_SEARCH_LIMITS.includes(limit)) {
+    const err = new Error('Limite inválido. Usa 100, 200, 300, 400 ou 500.');
+    err.code = 'VALIDATION';
+    throw err;
+  }
+  return limit;
+}
+
+async function getConsumption(client, { userId, quotaType, periodStart = null }) {
+  const { rows } = await client.query(
+    `SELECT
+       COALESCE(SUM(units) FILTER (WHERE status = 'committed'), 0)::int AS used,
+       COALESCE(SUM(units) FILTER (WHERE status IN ('held', 'pending_remote')), 0)::int AS reserved
+     FROM search_quota_holds
+     WHERE user_id = $1 AND quota_type = $2
+       AND ($3::timestamptz IS NULL OR period_start = $3::timestamptz)`,
+    [userId, quotaType, periodStart]
+  );
+  return {
+    used: Number(rows[0] && rows[0].used) || 0,
+    reserved: Number(rows[0] && rows[0].reserved) || 0,
+  };
+}
+
+async function insertHold(client, {
+  userId, searchId, requestedLimit, units, quotaType, period = null,
+}) {
+  const { rows } = await client.query(
+    `INSERT INTO search_quota_holds (
+       user_id, search_id, quota_type, period_start, period_end,
+       requested_limit, units, status, idempotency_key, hold_expires_at
+     ) VALUES ($1,$2,$3,$4,$5,$6,$7,'held',$8,NOW() + INTERVAL '20 minutes')
+     RETURNING id, user_id, search_id, quota_type, period_start, period_end,
+               requested_limit, units, status, hold_expires_at`,
+    [
+      userId, searchId, quotaType,
+      period && period.periodStart || null,
+      period && period.periodEnd || null,
+      requestedLimit, units, `search-quota:${userId}:${searchId}`,
+    ]
+  );
+  return rows[0];
+}
+
+async function reserveSearchQuota(client, { userId, searchId, requestedLimit }) {
+  validateSearchLimit(requestedLimit);
+  const units = calculateSearchUnits(requestedLimit);
+  if (!userId || !searchId) {
+    return { ok: false, reason: 'MISSING_IDS', message: 'Identificadores em falta para reserva de quota.' };
+  }
+
+  await lockUserForUpdate(client, userId);
+  const prior = await client.query(
+    `SELECT * FROM search_quota_holds WHERE search_id = $1 FOR UPDATE`, [searchId]
+  );
+  if (prior.rows[0]) {
+    const row = prior.rows[0];
+    if (String(row.user_id) !== String(userId)
+      || Number(row.requested_limit) !== Number(requestedLimit)
+      || Number(row.units) !== units) {
+      const err = new Error('Reserva comercial idempotente incompatível com o pedido original.');
+      err.code = 'SEARCH_QUOTA_IDEMPOTENCY_MISMATCH';
+      throw err;
+    }
+    if (row.status === 'released') {
+      return {
+        ok: false, reason: 'SEARCH_QUOTA_ALREADY_RELEASED',
+        message: 'A reserva desta pesquisa já foi libertada; inicia uma nova pesquisa.',
+      };
+    }
+    return { ok: true, replayed: true, hold: row, quotaType: row.quota_type, units };
+  }
+
+  const { rows: userRows } = await client.query(
+    `SELECT free_search_granted_at FROM users WHERE id = $1`, [userId]
+  );
+  if (userRows[0] && userRows[0].free_search_granted_at) {
+    const usage = await getConsumption(client, { userId, quotaType: 'free' });
+    if (FREE_SEARCH_UNITS - usage.used - usage.reserved >= units) {
+      const hold = await insertHold(client, { userId, searchId, requestedLimit, units, quotaType: 'free' });
+      return {
+        ok: true, quotaType: 'free', mode: 'trial', units,
+        limit: requestedLimit, planLimit: FREE_SEARCH_UNITS,
+        used: usage.used, reserved: usage.reserved, remaining: FREE_SEARCH_UNITS - usage.used - usage.reserved - units,
+        hold,
+      };
+    }
+  }
+
+  const sub = await subscriptionService.getActiveSubscription(userId, client);
+  if (!sub) {
+    return {
+      ok: false, reason: 'QUOTA_EXHAUSTED',
+      message: 'As pesquisas gratuitas disponíveis foram utilizadas. É necessária uma subscrição Pro.',
+    };
+  }
+  if (String(sub.planName || '').trim().toLowerCase() !== 'pro') {
+    return { ok: false, reason: 'UNSUPPORTED_PLAN', message: 'Plano sem quota comercial de pesquisas configurada.' };
+  }
+  const period = subscriptionService.resolvePeriodWindow(sub, new Date());
+  if (!period) {
+    return { ok: false, reason: 'SUBSCRIPTION_EXPIRED', message: 'A sua subscrição expirou.' };
+  }
+  const planLimit = Number(sub.maxSearchesPerMonth) > 0
+    ? Number(sub.maxSearchesPerMonth)
+    : PRO_SEARCH_UNITS;
+  const usage = await getConsumption(client, { userId, quotaType: 'pro', periodStart: period.periodStart });
+  if (planLimit - usage.used - usage.reserved < units) {
+    return {
+      ok: false, reason: 'QUOTA_EXHAUSTED',
+      message: 'A quota de pesquisas deste ciclo foi esgotada.',
+      quotaType: 'pro', units, planLimit, used: usage.used, reserved: usage.reserved,
+      remaining: Math.max(0, planLimit - usage.used - usage.reserved), period,
+    };
+  }
+  const hold = await insertHold(client, {
+    userId, searchId, requestedLimit, units, quotaType: 'pro', period,
+  });
+  return {
+    ok: true, quotaType: 'pro', mode: 'paid', units, limit: requestedLimit,
+    planLimit, used: usage.used, reserved: usage.reserved,
+    remaining: planLimit - usage.used - usage.reserved - units,
+    period, subscription: sub, hold,
+  };
+}
+
+async function renewSearchQuotaHold(client, userId, holdId) {
+  if (!holdId) return { renewed: false };
+  const { rowCount, rows } = await client.query(
+    `UPDATE search_quota_holds SET hold_expires_at = NOW() + INTERVAL '20 minutes', updated_at = NOW()
+     WHERE id = $1 AND user_id = $2 AND status = 'held'
+     RETURNING hold_expires_at`, [holdId, userId]
+  );
+  return rowCount ? { renewed: true, holdUntil: rows[0].hold_expires_at } : { renewed: false };
+}
+
+async function commitSearchQuota(client, { userId, searchId }) {
+  const { rows } = await client.query(
+    `SELECT * FROM search_quota_holds WHERE search_id = $1 AND user_id = $2 FOR UPDATE`,
+    [searchId, userId]
+  );
+  if (!rows[0]) return { ok: true, skipped: true };
+  if (rows[0].status === 'committed') return { ok: true, replayed: true, units: rows[0].units };
+  if (!['held', 'pending_remote'].includes(rows[0].status)) {
+    const err = new Error('Reserva comercial não pode ser confirmada neste estado.');
+    err.code = 'SEARCH_QUOTA_INVALID_STATE';
+    throw err;
+  }
+  await client.query(
+    `UPDATE search_quota_holds SET status = 'committed', hold_expires_at = NULL,
+       committed_at = COALESCE(committed_at, NOW()), updated_at = NOW()
+     WHERE id = $1`, [rows[0].id]
+  );
+  return { ok: true, units: rows[0].units };
+}
+
+async function releaseSearchQuota(client, { userId, searchId, reason = 'not_sent' }) {
+  const { rows } = await client.query(
+    `SELECT * FROM search_quota_holds WHERE search_id = $1 AND user_id = $2 FOR UPDATE`,
+    [searchId, userId]
+  );
+  if (!rows[0]) return { ok: true, skipped: true };
+  if (rows[0].status === 'released') return { ok: true, replayed: true };
+  const reconciledNoSend = rows[0].status === 'pending_remote' && reason === 'reconciled_not_sent';
+  if (rows[0].status !== 'held' && !reconciledNoSend) return { ok: true, skipped: true, status: rows[0].status };
+  await client.query(
+    `UPDATE search_quota_holds SET status = 'released', hold_expires_at = NULL,
+       release_reason = $2, updated_at = NOW() WHERE id = $1`,
+    [rows[0].id, String(reason).slice(0, 200)]
+  );
+  return { ok: true, released: rows[0].units };
+}
+
+async function markSearchQuotaPendingRemote(client, { userId, searchId }) {
+  const { rows } = await client.query(
+    `UPDATE search_quota_holds SET status = 'pending_remote', hold_expires_at = NULL,
+       updated_at = NOW()
+     WHERE search_id = $1 AND user_id = $2 AND status IN ('held', 'pending_remote')
+     RETURNING id, units`, [searchId, userId]
+  );
+  return rows[0] ? { ok: true, pendingRemote: true, units: rows[0].units } : { ok: true, skipped: true };
+}
+
+function classifyProviderState(providers) {
+  let sent = false;
+  for (const provider of Array.isArray(providers) ? providers : []) {
+    const metrics = provider && provider.metrics || {};
+    if (provider && (provider.pendingRemote === true || metrics.pendingRemote === true || provider.status === 'running')) return 'pending_remote';
+    if (provider && provider.requestSent === true || metrics.requestSent === true
+      || Number(metrics.apiCalls) > 0) sent = true;
+  }
+  return sent ? 'sent' : 'not_sent';
+}
+
+async function settleSearchQuota(client, { userId, searchId, providers = [], reason = 'search_finished' }) {
+  const state = classifyProviderState(providers);
+  if (state === 'pending_remote') return markSearchQuotaPendingRemote(client, { userId, searchId });
+  if (state === 'sent') return commitSearchQuota(client, { userId, searchId });
+
+  const { rows } = await client.query(
+    `SELECT 1 FROM pending_remote_executions
+     WHERE user_id = $1 AND search_id = $2
+       AND status IN ('pending', 'reconciling', 'intervention') LIMIT 1`, [userId, searchId]
+  );
+  if (rows.length) return markSearchQuotaPendingRemote(client, { userId, searchId });
+  const { rows: holdRows } = await client.query(
+    `SELECT status FROM search_quota_holds WHERE user_id = $1 AND search_id = $2 FOR UPDATE`,
+    [userId, searchId]
+  );
+  if (holdRows[0] && holdRows[0].status === 'pending_remote') {
+    return resolvePendingRemoteQuota(client, { userId, searchId, sent: false });
+  }
+  return releaseSearchQuota(client, { userId, searchId, reason });
+}
+
+async function deferCancelledSearchQuota(client, { userId, searchId, providers = [] }) {
+  const state = classifyProviderState(providers);
+  if (state === 'pending_remote') return markSearchQuotaPendingRemote(client, { userId, searchId });
+  if (state === 'sent') return commitSearchQuota(client, { userId, searchId });
+  const { rows: remoteRows } = await client.query(
+    `SELECT 1 FROM pending_remote_executions WHERE user_id = $1 AND search_id = $2
+     AND status IN ('pending', 'reconciling', 'intervention') LIMIT 1`, [userId, searchId]
+  );
+  if (remoteRows.length) return markSearchQuotaPendingRemote(client, { userId, searchId });
+  const { rows } = await client.query(
+    `SELECT status FROM search_quota_holds WHERE user_id = $1 AND search_id = $2 FOR UPDATE`,
+    [userId, searchId]
+  );
+  if (rows[0] && rows[0].status === 'pending_remote') return { ok: true, pendingRemote: true, deferred: true };
+  return releaseSearchQuota(client, { userId, searchId, reason: 'cancelled_before_send' });
+}
+
+async function resolvePendingRemoteQuota(client, { userId, searchId, sent }) {
+  return sent
+    ? commitSearchQuota(client, { userId, searchId })
+    : releaseSearchQuota(client, { userId, searchId, reason: 'reconciled_not_sent' });
+}
+
+async function recoverOrphanedSearchQuotaHolds({ limit = 100 } = {}) {
+  const pool = getPool();
+  const { rows } = await pool.query(
+    `SELECT h.user_id, h.search_id
+     FROM search_quota_holds h
+     WHERE h.status = 'held' AND h.hold_expires_at <= NOW()
+     ORDER BY h.hold_expires_at ASC LIMIT $1`, [limit]
+  );
+  const result = { checked: rows.length, committed: 0, released: 0, held: 0, failed: 0 };
+  for (const candidate of rows) {
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      await lockUserForUpdate(client, candidate.user_id);
+      await client.query(`SELECT id FROM searches WHERE id = $1 AND user_id = $2 FOR UPDATE`, [candidate.search_id, candidate.user_id]);
+      const { rows: searches } = await client.query(
+        `SELECT status, providers_used FROM searches WHERE id = $1 AND user_id = $2`,
+        [candidate.search_id, candidate.user_id]
+      );
+      const { rows: activeRemote } = await client.query(
+        `SELECT 1 FROM pending_remote_executions WHERE search_id = $1 AND user_id = $2
+         AND status IN ('pending', 'reconciling', 'intervention') LIMIT 1`,
+        [candidate.search_id, candidate.user_id]
+      );
+      let providers = searches[0] && searches[0].providers_used;
+      if (typeof providers === 'string') {
+        try { providers = JSON.parse(providers); } catch (_) { providers = []; }
+      }
+      if (!Array.isArray(providers)) providers = [];
+      const state = classifyProviderState(providers);
+      let transition;
+      if (activeRemote.length || state === 'pending_remote') {
+        transition = await markSearchQuotaPendingRemote(client, candidate);
+        result.held += transition.pendingRemote ? 1 : 0;
+      } else if (state === 'sent') {
+        transition = await commitSearchQuota(client, candidate);
+        result.committed += transition.units ? 1 : 0;
+      } else {
+        transition = await releaseSearchQuota(client, { ...candidate, reason: 'abandoned_before_send' });
+        result.released += transition.released ? 1 : 0;
+      }
+      await client.query('COMMIT');
+    } catch (err) {
+      try { await client.query('ROLLBACK'); } catch (_) {}
+      result.failed += 1;
+    } finally {
+      client.release();
+    }
+  }
+  return result;
+}
+
+async function getQuotaUsage(userId, quotaType, periodStart = null) {
+  return getConsumption(getPool(), { userId, quotaType, periodStart });
+}
+
+module.exports = {
+  FREE_SEARCH_UNITS, PRO_SEARCH_UNITS, ALLOWED_SEARCH_LIMITS,
+  calculateSearchUnits, validateSearchLimit, reserveSearchQuota, renewSearchQuotaHold,
+  commitSearchQuota, releaseSearchQuota, markSearchQuotaPendingRemote,
+  settleSearchQuota, deferCancelledSearchQuota, resolvePendingRemoteQuota, recoverOrphanedSearchQuotaHolds,
+  getQuotaUsage, getConsumption, classifyProviderState,
+};

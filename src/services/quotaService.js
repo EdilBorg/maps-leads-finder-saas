@@ -12,11 +12,12 @@
 const planService = require('./planService');
 const subscriptionService = require('./subscriptionService');
 const leadQuotaService = require('./leadQuotaService');
+const searchQuotaService = require('./searchQuotaService');
 const providerUsageService = require('./providerUsageService');
-const { acquireFreeSearchHold, releaseFreeSearchHold } = require('./freeSearchHold');
 const { PROVIDER_MAX } = require('./searchEngine');
+const DATAFORSEO_DEPTH = require('./providers/dataForSeoProvider').DATAFORSEO_DEPTH;
 
-const TRIAL_MAX_LEADS = 200;
+const TRIAL_MAX_LEADS = 5;
 const DEFAULT_PAID_LIMITS = Object.freeze({
   dataforseo: { maxResults: null, maxCostMicroUsd: null, maxApiCalls: null },
   tomtom: { maxResults: null, maxCostMicroUsd: null, maxApiCalls: null },
@@ -61,11 +62,19 @@ async function authorizeAndReserve(client, {
   requestedLimit = 100,
   providerCodes = ['dataforseo', 'tomtom'],
 }) {
-  const hold = await acquireFreeSearchHold(client, userId, searchId);
-  if (hold.allowed) {
+  const commercial = await searchQuotaService.reserveSearchQuota(client, { userId, searchId, requestedLimit });
+  if (!commercial.ok) {
+    return {
+      mode: 'denied', reason: commercial.reason || 'QUOTA_EXHAUSTED',
+      message: commercial.message || 'Quota de pesquisas esgotada.',
+      holdToken: null, providers: [], commercial,
+    };
+  }
+  const commercialMode = commercial.quotaType === 'free' ? 'trial' : 'paid';
+  if (commercialMode === 'trial') {
     const global = await reserveTrialGlobalTomTom(userId, searchId, providerCodes, client);
     if (global && global.denied) {
-      await releaseFreeSearchHold(client, userId, hold.holdToken);
+      await searchQuotaService.releaseSearchQuota(client, { userId, searchId, reason: 'provider_quota_denied' });
       return {
         mode: 'denied',
         reason: 'GLOBAL_TOMTOM_LIMIT',
@@ -75,10 +84,11 @@ async function authorizeAndReserve(client, {
       };
     }
     return {
-      mode: 'trial',
-      holdToken: hold.holdToken,
-      holdUntil: hold.holdUntil,
-      limit: Math.min(requestedLimit, TRIAL_MAX_LEADS),
+      mode: commercialMode,
+      quotaType: commercial.quotaType,
+      quotaUnits: commercial.units,
+      quotaHoldId: commercial.hold.id,
+      limit: requestedLimit,
       providers: providerCodes.map((code) => ({
         code,
         allowed: true,
@@ -131,35 +141,6 @@ async function authorizeAndReserve(client, {
     };
   }
 
-  // Commercial delivered-leads quota (plan.max_results_per_month)
-  const planRow = await planService.getPlanById(sub.planId, client);
-  const planLeadLimit = planRow && planRow.maxResultsPerMonth != null
-    ? Number(planRow.maxResultsPerMonth)
-    : null;
-
-  let leadHold = null;
-  if (planLeadLimit != null && planLeadLimit > 0) {
-    leadHold = await leadQuotaService.reserveLeadQuota(client, {
-      userId,
-      searchId,
-      requestedLimit,
-      planLimit: planLeadLimit,
-      periodStart: window.periodStart,
-      periodEnd: window.periodEnd,
-      idempotencyKey: `lead-quota:${userId}:${searchId}`,
-    });
-    if (!leadHold.ok) {
-      return {
-        mode: 'denied',
-        reason: leadHold.reason || 'QUOTA_EXHAUSTED',
-        message: leadHold.message || 'Quota de leads esgotada neste ciclo.',
-        holdToken: null,
-        providers: [],
-        leadHold,
-      };
-    }
-  }
-
   const planLimits = await planService.listProviderLimits(sub.planId, client);
   const limitByCode = {};
   for (const pl of planLimits) limitByCode[pl.providerCode] = pl;
@@ -179,7 +160,7 @@ async function authorizeAndReserve(client, {
 
     const wantResults = Math.min(
       PROVIDER_MAX[code] || 200,
-      requestedLimit || 200,
+      code === 'dataforseo' ? DATAFORSEO_DEPTH : (requestedLimit || 200),
       maxResults != null ? maxResults : (PROVIDER_MAX[code] || 200)
     );
 
@@ -261,9 +242,7 @@ async function authorizeAndReserve(client, {
   }
 
   if (allowed.length === 0) {
-    if (leadHold && leadHold.ok && searchId) {
-      try { await leadQuotaService.releaseLeadQuota(client, { userId, searchId }); } catch (_) {}
-    }
+    await searchQuotaService.releaseSearchQuota(client, { userId, searchId, reason: 'providers_exhausted' });
     return {
       mode: 'denied',
       reason: 'PROVIDERS_EXHAUSTED',
@@ -277,19 +256,16 @@ async function authorizeAndReserve(client, {
 
   const planCap = sub.maxResultsPerSearch != null && sub.maxResultsPerSearch > 0
     ? sub.maxResultsPerSearch : requestedLimit;
-  let limit = Math.min(requestedLimit, planCap);
-  if (leadHold && leadHold.ok && leadHold.effectiveLimit != null) {
-    // Use commercial hold size as-is (may be < 100); do not re-normalize upward.
-    limit = Math.min(limit, leadHold.effectiveLimit);
-  }
+  const limit = Math.min(requestedLimit, planCap);
 
   return {
     mode: 'paid',
-    holdToken: null,
+    quotaType: commercial.quotaType,
+    quotaUnits: commercial.units,
+    quotaHoldId: commercial.hold.id,
     subscription: sub,
     period: window,
     limit,
-    leadHold: leadHold || null,
     providers: [...allowed, ...skipped],
   };
 }
@@ -312,7 +288,8 @@ async function commitProviderMetrics(userId, searchId, providerCode, reservation
     return { ok: true, pendingRemote: true };
   }
 
-  const actualCostMicroUsd = metrics && metrics.costMicroUsd != null ? Number(metrics.costMicroUsd) : null;
+  // Keep integer micro-USD exact through to providerUsageService.
+  const actualCostMicroUsd = metrics && metrics.costMicroUsd != null ? String(metrics.costMicroUsd) : null;
 
   const commitArgs = {
     userId,
@@ -944,47 +921,45 @@ async function releaseAllReservations(userId, searchId, providers, {
 async function getClientQuotaView(userId) {
   const pool = getPool();
   const { rows: userRows } = await pool.query(
-    `SELECT free_search_used, free_search_hold_token, free_search_hold_until FROM users WHERE id = $1`,
+    `SELECT free_search_granted_at FROM users WHERE id = $1`,
     [userId]
   );
   const u = userRows[0] || {};
-  const trialAvailable = !u.free_search_used
-    && (!u.free_search_hold_token || !u.free_search_hold_until || new Date(u.free_search_hold_until) < new Date());
-
   const sub = await subscriptionService.getActiveSubscription(userId);
   let period = null;
-  let usage = [];
-  let limits = [];
   if (sub) {
     period = subscriptionService.resolvePeriodWindow(sub, new Date());
-    if (period) {
-      usage = await providerUsageService.getUserUsageSummary(userId, period.periodStart);
-      limits = await planService.listProviderLimits(sub.planId);
-    }
   }
 
-  function remainingFor(code) {
-    const lim = limits.find((l) => l.providerCode === code);
-    const def = DEFAULT_PAID_LIMITS[code];
-    const max = lim && lim.maxResultsPerPeriod != null ? lim.maxResultsPerPeriod
-      : (def && def.maxResults != null ? def.maxResults : null);
-    const row = usage.find((x) => x.providerCode === code);
-    const used = row ? row.resultsUsed + row.resultsReserved : 0;
-    if (max == null) return { max: null, used, remaining: null };
-    return { max, used, remaining: Math.max(0, max - used) };
-  }
+  const freeGranted = Boolean(u.free_search_granted_at);
+  const freeUsage = freeGranted
+    ? await searchQuotaService.getQuotaUsage(userId, 'free')
+    : { used: 0, reserved: 0 };
+  const freeRemaining = freeGranted
+    ? Math.max(0, searchQuotaService.FREE_SEARCH_UNITS - freeUsage.used - freeUsage.reserved)
+    : 0;
+  const proUsage = sub && period
+    ? await searchQuotaService.getQuotaUsage(userId, 'pro', period.periodStart)
+    : { used: 0, reserved: 0 };
+  const proLimit = sub
+    ? (Number(sub.maxSearchesPerMonth) > 0 ? Number(sub.maxSearchesPerMonth) : searchQuotaService.PRO_SEARCH_UNITS)
+    : null;
+  const searchQuota = sub ? {
+    type: 'pro', limit: proLimit, used: proUsage.used, reserved: proUsage.reserved,
+    remaining: Math.max(0, proLimit - proUsage.used - proUsage.reserved),
+    periodStart: period && period.periodStart, periodEnd: period && period.periodEnd,
+    nextRenewalAt: sub.endsAt || null,
+  } : {
+    type: 'free', limit: freeGranted ? searchQuotaService.FREE_SEARCH_UNITS : 0,
+    used: freeUsage.used, reserved: freeUsage.reserved, remaining: freeRemaining,
+    granted: freeGranted, grantedAt: u.free_search_granted_at || null,
+    renews: false,
+  };
 
-  // Client-facing consumption: final delivered leads (total_after_filters).
-  // Paid: current subscription cycle. Trial: all completed/partial trial searches.
-  // Exclude failed/cancelled. Do not sum provider raw quotas.
+  // Keep delivered-lead fields for existing API consumers and historical reporting.
   let deliveredResults = 0;
   let duplicatesRemoved = 0;
-  let planLimit = null;
-  const trialInProgress = Boolean(
-    u.free_search_hold_token && u.free_search_hold_until
-    && new Date(u.free_search_hold_until) > new Date() && !u.free_search_used
-  );
-  const trialUsed = Boolean(u.free_search_used);
+  let legacyLeadLimit = null;
 
   if (sub && period && period.periodStart && period.periodEnd) {
     const { rows: delRows } = await pool.query(
@@ -1003,7 +978,7 @@ async function getClientQuotaView(userId) {
     deliveredResults = delRows[0] ? Number(delRows[0].delivered) || 0 : 0;
     duplicatesRemoved = delRows[0] ? Number(delRows[0].dupes) || 0 : 0;
     if (sub.maxResultsPerMonth != null && Number(sub.maxResultsPerMonth) > 0) {
-      planLimit = Number(sub.maxResultsPerMonth);
+      legacyLeadLimit = Number(sub.maxResultsPerMonth);
     }
   } else {
     const { rows: trialRows } = await pool.query(
@@ -1019,11 +994,6 @@ async function getClientQuotaView(userId) {
     );
     deliveredResults = trialRows[0] ? Number(trialRows[0].delivered) || 0 : 0;
     duplicatesRemoved = trialRows[0] ? Number(trialRows[0].dupes) || 0 : 0;
-    planLimit = TRIAL_MAX_LEADS;
-    if (trialUsed && deliveredResults === 0) {
-      // Trial consumed (flag set) but no countable rows — treat as fully used.
-      deliveredResults = TRIAL_MAX_LEADS;
-    }
   }
 
   let reservedLeads = 0;
@@ -1037,8 +1007,8 @@ async function getClientQuotaView(userId) {
       throw err;
     }
   }
-  const remaining = planLimit != null
-    ? Math.max(0, planLimit - deliveredResults - reservedLeads)
+  const remainingLeads = legacyLeadLimit != null
+    ? Math.max(0, legacyLeadLimit - deliveredResults - reservedLeads)
     : null;
 
   let planStatus = 'Disponível';
@@ -1049,26 +1019,36 @@ async function getClientQuotaView(userId) {
     else if (st === 'expired') planStatus = 'Expirado';
     else if (st === 'pending') planStatus = 'Pendente';
     else planStatus = sub.status || 'Activo';
-  } else if (trialInProgress) {
-    planStatus = 'Activo';
-  } else if (trialUsed || (planLimit != null && deliveredResults >= planLimit)) {
+  } else if (!freeGranted) {
+    planStatus = 'Sem oferta Free';
+  } else if (freeRemaining === 0 && freeUsage.reserved > 0) {
+    planStatus = 'Pesquisa em curso';
+  } else if (freeRemaining === 0) {
     planStatus = 'Concluído';
-  } else if (trialAvailable) {
-    planStatus = 'Disponível';
   }
 
   return {
     trial: {
-      available: trialAvailable && !trialUsed,
-      used: trialUsed,
-      maxLeads: TRIAL_MAX_LEADS,
-      inProgress: trialInProgress,
+      available: freeGranted && freeRemaining > 0,
+      used: freeUsage.used > 0,
+      granted: freeGranted,
+      grantedAt: u.free_search_granted_at || null,
+      maxSearches: searchQuotaService.FREE_SEARCH_UNITS,
+      searchesUsed: freeUsage.used,
+      searchesReserved: freeUsage.reserved,
+      searchesRemaining: freeRemaining,
+      renews: false,
+      inProgress: freeUsage.reserved > 0,
     },
     subscription: sub ? {
       id: sub.id, status: sub.status, planId: sub.planId, planName: sub.planName,
       startsAt: sub.startsAt, endsAt: sub.endsAt, nextRenewalAt: sub.endsAt,
       maxResultsPerMonth: sub.maxResultsPerMonth != null ? Number(sub.maxResultsPerMonth) : null,
       maxResultsPerSearch: sub.maxResultsPerSearch != null ? Number(sub.maxResultsPerSearch) : null,
+      maxSearchesPerMonth: proLimit,
+      searchesUsed: proUsage.used,
+      searchesReserved: proUsage.reserved,
+      searchesRemaining: Math.max(0, proLimit - proUsage.used - proUsage.reserved),
       periodDays: period && period.periodDays != null ? period.periodDays : (sub.periodDays != null ? sub.periodDays : null),
       priceCents: sub.priceCents != null ? Number(sub.priceCents) : null,
       currency: sub.currency || 'USD',
@@ -1088,18 +1068,19 @@ async function getClientQuotaView(userId) {
         : null,
     },
     usage: {
+      searchesUsed: searchQuota.used,
+      searchesReserved: searchQuota.reserved,
+      searchesAvailable: searchQuota.remaining,
+      searchesLimit: searchQuota.limit,
+      quotaType: searchQuota.type,
+      nextRenewalAt: searchQuota.type === 'pro' ? searchQuota.nextRenewalAt : null,
+      searchQuota,
       deliveredResults,
       reservedLeads,
-      availableLeads: remaining,
-      planLimit,
-      remaining,
+      availableLeads: remainingLeads,
+      planLimit: legacyLeadLimit,
+      remaining: remainingLeads,
       duplicatesRemoved,
-    },
-    // Internal provider quotas kept for admin/debug; client UI must not render these.
-    providers: {
-      apify: remainingFor('apify'),
-      brightdata: remainingFor('brightdata'),
-      tomtom: remainingFor('tomtom'),
     },
   };
 }

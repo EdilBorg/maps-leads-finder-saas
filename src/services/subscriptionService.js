@@ -22,7 +22,7 @@ async function getPeriodDays(client) {
 async function getActiveSubscription(userId, client) {
   const db = client || getPool();
   const { rows } = await db.query(
-    `SELECT s.*, p.name AS plan_name, p.max_results_per_search, p.max_results_per_month, p.price_cents, p.currency, p.features
+    `SELECT s.*, p.name AS plan_name, p.max_searches_per_month, p.max_results_per_search, p.max_results_per_month, p.price_cents, p.currency, p.features
      FROM subscriptions s JOIN plans p ON p.id = s.plan_id
      WHERE s.user_id = $1 AND s.status = 'active'
        AND (s.ends_at IS NULL OR s.ends_at > NOW())
@@ -160,6 +160,7 @@ function mapSubscription(row) {
     startsAt: row.starts_at, endsAt: row.ends_at, source: row.source,
     externalRef: row.external_ref,
     periodDays: row.period_days != null ? Number(row.period_days) : PERIOD_DAYS_DEFAULT,
+    maxSearchesPerMonth: row.max_searches_per_month != null ? Number(row.max_searches_per_month) : null,
     maxResultsPerSearch: row.max_results_per_search != null ? row.max_results_per_search : null,
     maxResultsPerMonth: row.max_results_per_month != null ? Number(row.max_results_per_month) : null,
     priceCents: row.price_cents != null ? Number(row.price_cents) : null,

@@ -34,6 +34,20 @@ describe('TomTom requestSent behavioral', () => {
     assert.equal(result.requestSent, false, 'Should not mark as sent when cancelled before HTTP');
   });
 
+  it('does not send Discover when cancellation wins the pre-send quota callback', async () => {
+    let calls = 0;
+    globalThis.fetch = async () => { calls += 1; throw new Error('must not send'); };
+    const result = await tomtom.search(
+      { query: 'coffee', lat: -25.9, lng: 32.6, radius: 1000 },
+      {
+        onRemoteStarted: async () => { throw Object.assign(new Error('cancelled'), { code: 'CANCELLED' }); },
+      }
+    );
+    assert.equal(result.errorCode, 'CANCELLED');
+    assert.equal(result.requestSent, false);
+    assert.equal(calls, 0);
+  });
+
   it('cancel during HTTP fetch: preserves requestSent=true', async () => {
     globalThis.fetch = async (url, options) => {
       return new Promise((resolve, reject) => {

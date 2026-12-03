@@ -42,6 +42,11 @@ function resolveSignal(second) {
   return undefined;
 }
 
+function resolveOnRemoteStarted(second) {
+  if (!second || typeof second !== 'object') return null;
+  return typeof second.onRemoteStarted === 'function' ? second.onRemoteStarted : null;
+}
+
 function isValidLatLng(lat, lng) {
   return (
     Number.isFinite(lat) &&
@@ -344,6 +349,7 @@ function buildDiscoverBody({ query, location, country, lat, lng, radius, maxResu
 async function search(criteria, signalOrOpts) {
   if (!isConfigured()) return notConfigured(CODE);
   const signal = resolveSignal(signalOrOpts);
+  const onRemoteStarted = resolveOnRemoteStarted(signalOrOpts);
   const key = apiKey();
   const query = String(criteria.query || '').trim();
   const location = String(criteria.location || '').trim();
@@ -396,8 +402,26 @@ async function search(criteria, signalOrOpts) {
       process.env.TOMTOM_DISCOVER_ATTRIBUTES ||
       'results(id,title,type,position,address,subtitles,contacts,poiTypes,distanceInMeters)';
 
+    if (onRemoteStarted) {
+      try {
+        await onRemoteStarted({ providerCode: CODE, beforeSend: true });
+      } catch (persistErr) {
+        const out = errorResult(persistErr && persistErr.code === 'CANCELLED' ? 'CANCELLED' : 'REMOTE_PERSIST_FAILED',
+          persistErr && persistErr.code === 'CANCELLED' ? 'TomTom search cancelled' : 'Failed to persist TomTom request state');
+        out.errorStage = 'persist';
+        out.requestSent = false;
+        out.cause = persistErr;
+        return out;
+      }
+    }
+
     const data = await withTimeout(
       (sig) => {
+        if (sig && sig.aborted) {
+          const cancelled = new Error('TomTom search cancelled before Discover request');
+          cancelled.code = 'CANCELLED';
+          throw cancelled;
+        }
         requestSent = true;
         return fetch(DISCOVER_URL, {
           method: 'POST',
@@ -452,12 +476,17 @@ async function search(criteria, signalOrOpts) {
     if (err && (err.code === 'CANCELLED' || err.name === 'AbortError')) {
       const out = errorResult('CANCELLED', 'TomTom search cancelled');
       out.requestSent = requestSent;
+      if (requestSent) {
+        out.pendingRemote = true;
+        out.metrics = { rawCount: 0, apiCalls: 1, geocodeCalls, requestSent: true, pendingRemote: true };
+      }
       return out;
     }
     if (err && err.code === 'PROVIDER_TIMEOUT') {
       const out = errorResult('TIMEOUT', err.message || 'TomTom timeout', { errorStage: 'search' });
       out.requestSent = requestSent || true;
-      out.metrics = { rawCount: 0, apiCalls: 1, geocodeCalls };
+      out.pendingRemote = true;
+      out.metrics = { rawCount: 0, apiCalls: 1, geocodeCalls, requestSent: true, pendingRemote: true };
       return out;
     }
     const out = errorResult(err.code || 'PROVIDER_ERROR', err.message || 'tomtom failed', {

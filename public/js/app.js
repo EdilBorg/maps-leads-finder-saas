@@ -3293,10 +3293,10 @@
     const planName = (current && current.name) || (sub && sub.planName) || (active ? 'Pro' : 'Trial');
     const startsAt = (current && current.startsAt) || (sub && sub.startsAt) || null;
     const endsAt = (current && current.endsAt) || (sub && (sub.endsAt || sub.nextRenewalAt)) || null;
-    const delivered = typeof usage.deliveredResults === 'number' ? usage.deliveredResults : 0;
-    const planLimit = usage.planLimit != null && Number(usage.planLimit) > 0 ? Number(usage.planLimit) : null;
-    const remaining = planLimit != null ? Math.max(0, planLimit - delivered) : null;
-    const pct = planLimit != null && planLimit > 0 ? Math.min(100, Math.round((delivered / planLimit) * 100)) : 0;
+    const searchesUsed = Number(usage.searchesUsed) || 0;
+    const searchesLimit = Number(usage.searchesLimit) || 0;
+    const searchesRemaining = Number(usage.searchesAvailable) || 0;
+    const searchPct = searchesLimit > 0 ? Math.min(100, Math.round((searchesUsed / searchesLimit) * 100)) : 0;
     const left = daysLeft(endsAt);
 
     let statusLabel = 'Trial';
@@ -3304,7 +3304,10 @@
     if (active) {
       statusLabel = 'Pro activo';
       chipClass = 'is-active';
-    } else if (trial && trial.used) {
+    } else if (trial && !trial.granted) {
+      statusLabel = 'Sem oferta Free';
+      chipClass = 'is-danger';
+    } else if (trial && trial.searchesRemaining === 0 && !trial.inProgress) {
       statusLabel = 'Trial esgotado';
       chipClass = 'is-danger';
     } else if (String(planName).toLowerCase() === 'trial') {
@@ -3333,32 +3336,32 @@
       html += '<div><span class="label">Plano</span><strong>' + esc(planName) + '</strong></div>';
       html += '<div><span class="label">Estado</span><strong>' + esc(statusLabel) + '</strong></div>';
       html += '<div><span class="label">Início</span>' + esc(fmtDate(startsAt)) + '</div>';
-      html += '<div><span class="label">Expiração</span>' + esc(fmtDate(endsAt)) + '</div>';
+      html += '<div><span class="label">' + (active ? 'Próxima renovação' : 'Validade') + '</span>' + esc(active ? fmtDate(sub.nextRenewalAt || endsAt) : 'Sem renovação') + '</div>';
       if (left != null && active) {
         html += '<div><span class="label">Dias restantes</span>' + esc(left) + '</div>';
       }
       html += '</div>';
       html += '<div style="margin-top:1.1rem">';
-      html += '<div class="label" style="font-size:.72rem;text-transform:uppercase;letter-spacing:.04em;color:var(--muted,#94a3b8)">Utilização de leads</div>';
-      if (planLimit != null) {
-        html += '<div style="font-size:1.35rem;font-weight:700;margin-top:.2rem">' + esc(delivered) + ' <span class="muted" style="font-size:1rem;font-weight:500">/ ' + esc(planLimit) + '</span></div>';
-        html += '<div class="billing-usage-bar"><span style="width:' + pct + '%"></span></div>';
-        html += '<div class="muted" style="font-size:.85rem">' + esc(remaining) + ' restantes · ' + esc(pct) + '% utilizado</div>';
-      } else {
-        html += '<div style="font-size:1.35rem;font-weight:700;margin-top:.2rem">' + esc(delivered) + '</div>';
+      html += '<div class="label" style="font-size:.72rem;text-transform:uppercase;letter-spacing:.04em;color:var(--muted,#94a3b8)">Pesquisas utilizadas</div>';
+      html += '<div style="font-size:1.35rem;font-weight:700;margin-top:.2rem">' + esc(searchesUsed) + ' <span class="muted" style="font-size:1rem;font-weight:500">/ ' + esc(searchesLimit) + '</span></div>';
+      html += '<div class="billing-usage-bar"><span style="width:' + searchPct + '%"></span></div>';
+      html += '<div class="muted" style="font-size:.85rem">' + esc(searchesRemaining) + ' pesquisas restantes · ' + esc(searchPct) + '% utilizado</div>';
+      if (!active && !trial.granted) {
+        html += '<div class="muted" style="font-size:.8rem;margin-top:.35rem">Esta conta foi criada antes da oferta Free e não recebeu as 5 pesquisas.</div>';
       }
       if (startsAt || endsAt) {
         html += '<div class="muted" style="font-size:.8rem;margin-top:.35rem">Ciclo: ' + esc(fmtDate(startsAt)) + ' → ' + esc(fmtDate(endsAt)) + '</div>';
       }
+      html += '<div class="muted" style="font-size:.8rem;margin-top:.35rem">Pedidos até 300 resultados consomem 1 pesquisa; pedidos acima de 300 até 500 consomem 2.</div>';
       html += '</div></div>';
 
       html += '<div class="billing-card billing-card-pro">';
       html += '<div style="font-size:.75rem;font-weight:700;letter-spacing:.08em">PRO</div>';
       html += '<div class="billing-pro-price">USD 19.99 <span>/ 30 dias</span></div>';
       html += '<ul class="billing-benefits">';
-      html += '<li>2.500 leads entregues por ciclo</li>';
-      html += '<li>Pesquisas ilimitadas</li>';
-      html += '<li>Até 500 leads por pesquisa</li>';
+      html += '<li>30 pesquisas por ciclo de 30 dias</li>';
+      html += '<li>Até 300 resultados por pesquisa: 1 pesquisa</li>';
+      html += '<li>301 a 500 resultados por pesquisa: 2 pesquisas</li>';
       html += '</ul>';
       html += '<button type="button" class="btn btn-primary" id="btn-open-subscribe-modal" style="width:100%">' + esc(cta) + '</button>';
       html += '</div>';

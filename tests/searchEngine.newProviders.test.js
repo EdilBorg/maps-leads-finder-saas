@@ -18,9 +18,9 @@ describe('new search engine', () => {
   });
 
   it('provider max limits for active path', () => {
-    assert.equal(PROVIDER_MAX.dataforseo, 500);
+    assert.equal(PROVIDER_MAX.dataforseo, 700);
     assert.equal(PROVIDER_MAX.tomtom, 100);
-    assert.equal(providerLimit('dataforseo', 500), 500);
+    assert.equal(providerLimit('dataforseo', 500), 700);
     assert.equal(providerLimit('tomtom', 300), 100);
     assert.equal(providerLimit('tomtom', 50), 100); // invalid limit normalized to 100
   });
@@ -198,21 +198,31 @@ describe('new search engine', () => {
     assert.ok(result.results.length <= 100);
   });
 
-  it('passes depth/limit into dataforseo and caps tomtom at 100', async () => {
-    const seen = {};
-    const providers = {
-      dataforseo: {
-        code: 'dataforseo',
-        search: async (c) => { seen.dataforseo = c.limit; return { status: 'empty', results: [] }; },
-      },
-      tomtom: {
-        code: 'tomtom',
-        search: async (c) => { seen.tomtom = c.limit; return { status: 'empty', results: [] }; },
-      },
-    };
-    await executeSearch({ query: 'q', location: 'l', limit: 500, providers, allowedProviders: ['dataforseo', 'tomtom'] });
-    assert.equal(seen.dataforseo, 500);
-    // empty DFS → missing 500 → tomtom gets min(100, 500) = 100
-    assert.equal(seen.tomtom, 100);
+  it('always requests DataForSEO depth 700 and caps the final result count at the client limit', async () => {
+    for (const requestedLimit of [100, 200, 300, 400, 500]) {
+      const seen = {};
+      const providers = {
+        dataforseo: {
+          code: 'dataforseo',
+          search: async (c) => {
+            seen.dataforseo = c.limit;
+            seen.requestedLimit = c.requestedLimit;
+            return { status: 'ok', results: Array.from({ length: 700 }, (_, i) => ({
+              name: `Business ${i}`, address: `Address ${i}`, sourceProvider: 'dataforseo', externalId: `dfs-${i}`,
+            })) };
+          },
+        },
+        tomtom: {
+          code: 'tomtom',
+          search: async (c) => { seen.tomtom = c.limit; return { status: 'empty', results: [] }; },
+        },
+      };
+      const result = await executeSearch({ query: 'q', location: 'l', limit: requestedLimit, providers, allowedProviders: ['dataforseo', 'tomtom'] });
+      assert.equal(seen.dataforseo, 700);
+      assert.equal(seen.requestedLimit, requestedLimit);
+      assert.equal(seen.tomtom, undefined);
+      assert.equal(result.results.length, requestedLimit);
+      assert.equal(result.totals.limit, requestedLimit);
+    }
   });
 });
