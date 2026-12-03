@@ -33,7 +33,7 @@ function getPool() {
  * Reserve global TomTom calls when the provider list includes tomtom or when
  * Bright Data may perform geocoding (1 call). Used by both trial and paid paths.
  */
-async function reserveTrialGlobalTomTom(userId, searchId, providerCodes) {
+async function reserveTrialGlobalTomTom(userId, searchId, providerCodes, client) {
   // Discover only: at most 1 call per search. Geocoding does not consume Discover quota.
   const needsTomTom = providerCodes.includes('tomtom');
   let estCalls = needsTomTom ? 1 : 0;
@@ -43,6 +43,7 @@ async function reserveTrialGlobalTomTom(userId, searchId, providerCodes) {
     searchId,
     userId,
     idempotencyKey: `greserve-trial:${userId}:${searchId || 'none'}:tomtom`,
+    client,
   });
   if (!globalReserve.ok) {
     return { denied: true, reason: 'GLOBAL_TOMTOM_LIMIT', remaining: globalReserve.remaining };
@@ -62,7 +63,7 @@ async function authorizeAndReserve(client, {
 }) {
   const hold = await acquireFreeSearchHold(client, userId, searchId);
   if (hold.allowed) {
-    const global = await reserveTrialGlobalTomTom(userId, searchId, providerCodes);
+    const global = await reserveTrialGlobalTomTom(userId, searchId, providerCodes, client);
     if (global && global.denied) {
       return {
         mode: 'denied',
@@ -190,6 +191,7 @@ async function authorizeAndReserve(client, {
         searchId,
         userId,
         idempotencyKey: `greserve:${userId}:${searchId}:tomtom`,
+        client,
       });
       if (!globalReserve.ok) {
         skipped.push({ code, allowed: false, reason: 'GLOBAL_TOMTOM_LIMIT', reserve: null });
@@ -220,6 +222,7 @@ async function authorizeAndReserve(client, {
           globalReserve.periodStart, globalReserve.reservedCalls, {
             idempotencyKey: `grelease:${userId}:${searchId}:tomtom`,
             searchId, userId,
+            client,
           }
         );
       }
@@ -228,6 +231,7 @@ async function authorizeAndReserve(client, {
           globalReserve.geo.periodStart, globalReserve.geo.reservedCalls, {
             idempotencyKey: `grelease-geo:${userId}:${searchId}:bd`,
             searchId, userId,
+            client,
           }
         );
       }
@@ -292,7 +296,11 @@ async function authorizeAndReserve(client, {
 async function commitProviderMetrics(userId, searchId, providerCode, reservation, metrics) {
   if (!reservation) return null;
   const actualResults = metrics && metrics.rawCount != null ? Number(metrics.rawCount) : 0;
-  const actualApiCalls = metrics && metrics.apiCalls != null ? Number(metrics.apiCalls) : 0;
+  let actualApiCalls = metrics && metrics.apiCalls != null ? Number(metrics.apiCalls) : 0;
+  if (!Number.isFinite(actualApiCalls)) actualApiCalls = 0;
+  if (providerCode === 'tomtom' && actualApiCalls === 0 && metrics && metrics.requestSent) {
+    actualApiCalls = 1;
+  }
   const geocodeCalls = metrics && metrics.geocodeCalls != null ? Number(metrics.geocodeCalls) : 0;
   const pendingRemote = !!(metrics && metrics.pendingRemote);
 
@@ -305,7 +313,7 @@ async function commitProviderMetrics(userId, searchId, providerCode, reservation
 
   const actualCostMicroUsd = metrics && metrics.costMicroUsd != null ? Number(metrics.costMicroUsd) : null;
 
-  const result = await providerUsageService.commit({
+  const commitArgs = {
     userId,
     providerCode,
     periodStart: reservation.periodStart,
@@ -323,20 +331,36 @@ async function commitProviderMetrics(userId, searchId, providerCode, reservation
     pendingRemote: false,
     unitCostMicroUsd: reservation.unitCostMicroUsd,
     fixedExecutionCostMicroUsd: reservation.fixedExecutionCostMicroUsd,
-  });
+  };
 
-  if (reservation.global && reservation.global.periodStart && !reservation.global.geo) {
+  const hasGlobalTomTomReserve = reservation.global && reservation.global.periodStart && !reservation.global.geo;
+  let result;
+  if (providerCode === 'tomtom' && hasGlobalTomTomReserve) {
     // Discover quota only — never include geocodeCalls
     let calls = Number.isFinite(actualApiCalls) ? actualApiCalls : 0;
     // Conservative: if Discover request was sent, count at least 1
     if (calls === 0 && metrics && metrics.requestSent) calls = 1;
     calls = Math.min(1, Math.max(0, calls));
-    await providerUsageService.commitGlobalTomTomCalls(
-      reservation.global.periodStart,
-      reservation.global.reservedCalls || 0,
-      calls,
-      { idempotencyKey: `gcommit:${userId}:${searchId}:tomtom`, searchId, userId }
-    );
+
+    const client = await getPool().connect();
+    try {
+      await client.query('BEGIN');
+      result = await providerUsageService.commit({ ...commitArgs, client });
+      await providerUsageService.commitGlobalTomTomCalls(
+        reservation.global.periodStart,
+        reservation.global.reservedCalls || 0,
+        calls,
+        { idempotencyKey: `gcommit:${userId}:${searchId}:tomtom`, searchId, userId, client }
+      );
+      await client.query('COMMIT');
+    } catch (err) {
+      try { await client.query('ROLLBACK'); } catch (_) {}
+      throw err;
+    } finally {
+      client.release();
+    }
+  } else {
+    result = await providerUsageService.commit(commitArgs);
   }
 
   // Geocoding is tracked only via metrics.geocodeCalls for audit — never on Discover ledger.
@@ -814,7 +838,45 @@ async function releaseAllReservations(userId, searchId, providers, {
         continue;
       }
 
-      // Non-remote providers (e.g. tomtom per-user) — no pending_remote path
+      if (p.code === 'tomtom') {
+        const client = await getPool().connect();
+        try {
+          await client.query('BEGIN');
+          await providerUsageService.release({
+            userId,
+            providerCode: p.code,
+            periodStart: p.reserve.periodStart,
+            reservedResults: p.reserve.reservedResults || 0,
+            reservedCostMicroUsd: p.reserve.reservedCostMicroUsd || 0,
+            reservedApiCalls: p.reserve.reservedApiCalls || 0,
+            searchId,
+            idempotencyKey: `release:${userId}:${searchId}:${p.code}`,
+            client,
+          });
+          if (p.reserve.global && p.reserve.global.periodStart && !p.reserve.global.geo) {
+            await providerUsageService.releaseGlobalTomTomCalls(
+              p.reserve.global.periodStart,
+              p.reserve.global.reservedCalls || 0,
+              {
+                idempotencyKey: `grelease:${userId}:${searchId}:${p.code}:tomtom`,
+                searchId,
+                userId,
+                client,
+              }
+            );
+          }
+          await client.query('COMMIT');
+          results.push({ providerCode: p.code, action: 'released' });
+        } catch (err) {
+          try { await client.query('ROLLBACK'); } catch (_) {}
+          throw err;
+        } finally {
+          client.release();
+        }
+        continue;
+      }
+
+      // Other non-remote providers — no pending_remote path
       await providerUsageService.release({
         userId,
         providerCode: p.code,
