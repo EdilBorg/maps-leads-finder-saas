@@ -172,6 +172,53 @@ async function resolveSuccess(row, actual) {
       return { ok: false, reason: 'lease_lost' };
     }
 
+    // DataForSEO can finish after runSearchJob has returned a timeout. Persist
+    // the recovered leads and reconcile commercial quota in this transaction,
+    // before the pending execution is marked resolved.
+    if (row.provider_code === 'dataforseo' && Array.isArray(actual.leads)) {
+      const searchEngine = require('./searchEngine');
+      const leadQuotaService = require('./leadQuotaService');
+      const { bulkInsertSearchResults } = require('./bulkInsertSearchResults');
+      const searchResult = await client.query(
+        `SELECT status, filters FROM searches WHERE id = $1 AND user_id = $2 FOR UPDATE`,
+        [row.search_id, row.user_id]
+      );
+      if (!searchResult.rows[0]) throw new Error('search not found for recovered DataForSEO task');
+      const search = searchResult.rows[0];
+      if (search.status === 'cancelled') throw new Error('search cancelled; recovered results not delivered');
+
+      const leads = searchEngine.deduplicate(actual.leads.map(searchEngine.normalizeLead).filter(Boolean));
+      const existing = await client.query(
+        `SELECT source_provider, external_id FROM search_results WHERE search_id = $1`,
+        [row.search_id]
+      );
+      const existingKeys = new Set(existing.rows.filter((r) => r.external_id != null)
+        .map((r) => `${r.source_provider}:${r.external_id}`));
+      const candidates = leads.filter((lead) => !lead.externalId || !existingKeys.has(`${lead.sourceProvider}:${lead.externalId}`));
+      const hold = await client.query(
+        `SELECT reserved_count, status FROM lead_quota_holds WHERE search_id = $1 AND user_id = $2 FOR UPDATE`,
+        [row.search_id, row.user_id]
+      );
+      if (hold.rows[0] && hold.rows[0].status === 'held') {
+        const capacity = Math.max(0, Number(hold.rows[0].reserved_count) - existing.rows.length);
+        candidates.splice(capacity);
+      }
+      const inserted = await bulkInsertSearchResults(client, { searchId: row.search_id, userId: row.user_id }, candidates);
+      const delivered = existing.rows.length + inserted;
+      if (hold.rows[0] && hold.rows[0].status === 'held') {
+        await leadQuotaService.commitLeadQuota(client, { userId: row.user_id, searchId: row.search_id, deliveredCount: delivered });
+      }
+      await client.query(
+        `UPDATE searches SET status = 'completed', total_after_filters = $2,
+           total_raw = GREATEST(COALESCE(total_raw, 0), $3),
+           total_normalized = GREATEST(COALESCE(total_normalized, 0), $3),
+           total_after_dedup = GREATEST(COALESCE(total_after_dedup, 0), $2),
+           completed_at = NOW(), error_summary = NULL
+         WHERE id = $1 AND user_id = $4 AND status IN ('running', 'failed', 'partial')`,
+        [row.search_id, delivered, actual.leads.length, row.user_id]
+      );
+    }
+
     if (row.period_start && (row.reserved_results != null || row.reserved_cost_micro_usd != null)) {
       // Prefer the same idempotency key as the normal search path so a prior
       // commitProviderMetrics cannot be double-applied by the reconciler.
@@ -326,6 +373,7 @@ async function processRow(row) {
       const apiCalls = Math.max(1, Number(row.reserved_api_calls) || 1);
       await resolveSuccess(row, {
         results: leads.length,
+        leads,
         apiCalls,
         costMicroUsd: cost.toString(),
       });
