@@ -187,19 +187,43 @@ async function resolveSuccess(row, actual) {
       const search = searchResult.rows[0];
       if (search.status === 'cancelled') throw new Error('search cancelled; recovered results not delivered');
 
-      const leads = searchEngine.deduplicate(actual.leads.map(searchEngine.normalizeLead).filter(Boolean));
+      const recovered = actual.leads.map(searchEngine.normalizeLead).filter(Boolean);
+      const filteredRecovered = searchEngine.applyFilters(recovered, search.filters || {});
       const existing = await client.query(
-        `SELECT source_provider, external_id FROM search_results WHERE search_id = $1`,
+        `SELECT name, address, phone, email, website, rating, reviews_count,
+                category, lat, lng, source_provider, external_id, raw_payload
+         FROM search_results WHERE search_id = $1 ORDER BY created_at ASC, id ASC`,
         [row.search_id]
       );
-      const existingKeys = new Set(existing.rows.filter((r) => r.external_id != null)
-        .map((r) => `${r.source_provider}:${r.external_id}`));
-      const candidates = leads.filter((lead) => !lead.externalId || !existingKeys.has(`${lead.sourceProvider}:${lead.externalId}`));
+      const persisted = existing.rows.map((r) => searchEngine.normalizeLead({
+        ...r, reviewsCount: r.reviews_count, externalId: r.external_id,
+        raw: r.raw_payload || {},
+      })).filter(Boolean);
+      // Existing rows come first so mergeLeads retains their stored values.
+      // Keep their raw row count separately: legacy duplicates must not be
+      // silently removed or alter historical delivery totals.
+      let dedupedBase = searchEngine.deduplicate(persisted);
+      const candidates = [];
+      for (const lead of filteredRecovered) {
+        const next = searchEngine.deduplicate([...dedupedBase, lead]);
+        if (next.length > dedupedBase.length) candidates.push(lead);
+        dedupedBase = next;
+      }
       const hold = await client.query(
         `SELECT reserved_count, status FROM lead_quota_holds WHERE search_id = $1 AND user_id = $2 FOR UPDATE`,
         [row.search_id, row.user_id]
       );
-      if (hold.rows[0] && hold.rows[0].status === 'held') {
+      const paidSearch = search.filters && search.filters.quotaMode !== 'trial';
+      if (paidSearch && (!hold.rows[0] || !['held', 'committed'].includes(hold.rows[0].status))) {
+        if (filteredRecovered.length) {
+          const err = new Error('Paid search has no valid commercial lead quota hold');
+          err.code = 'LEAD_QUOTA_MISSING_HOLD';
+          throw err;
+        }
+      }
+      if (hold.rows[0] && hold.rows[0].status === 'committed') {
+        candidates.splice(0);
+      } else if (hold.rows[0] && hold.rows[0].status === 'held') {
         const capacity = Math.max(0, Number(hold.rows[0].reserved_count) - existing.rows.length);
         candidates.splice(capacity);
       }
@@ -215,7 +239,7 @@ async function resolveSuccess(row, actual) {
            total_after_dedup = GREATEST(COALESCE(total_after_dedup, 0), $2),
            completed_at = NOW(), error_summary = NULL
          WHERE id = $1 AND user_id = $4 AND status IN ('running', 'failed', 'partial')`,
-        [row.search_id, delivered, actual.leads.length, row.user_id]
+        [row.search_id, delivered, recovered.length, row.user_id]
       );
     }
 
