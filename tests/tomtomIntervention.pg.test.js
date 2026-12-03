@@ -93,6 +93,40 @@ describe('TomTom intervention PostgreSQL', { skip: !RUN }, () => {
     );
   }
 
+  async function makeSearch(userId, query = 'mark-pending') {
+    const { rows } = await pool.query(
+      `INSERT INTO searches (user_id,query,location,status) VALUES ($1,$2,'loc','running') RETURNING id`,
+      [userId, `${query}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`]
+    );
+    searches.push(rows[0].id);
+    return rows[0].id;
+  }
+
+  function unverifiedReservation(f) {
+    return {
+      periodStart: f.period.periodStart,
+      periodEnd: f.period.periodEnd,
+      reservedResults: f.reserve.reservedResults,
+      reservedCostMicroUsd: f.reserve.reservedCostMicroUsd,
+      reservedApiCalls: f.reserve.reservedApiCalls,
+      unitCostMicroUsd: f.reserve.unitCostMicroUsd,
+      fixedExecutionCostMicroUsd: f.reserve.fixedExecutionCostMicroUsd,
+      includeFixedCost: f.reserve.includeFixedCost,
+      pricingVersion: f.reserve.pricingVersion,
+      global: { unlimited: true, reservedCalls: 1 },
+    };
+  }
+
+  function unverifiedMetrics(externalRunId = null) {
+    return {
+      ...(externalRunId ? { externalRunId } : { unknownRemote: true, allowMissingId: true }),
+      financialIdentity: 'unverified',
+      financialIdentityReason: 'original financial event is unavailable',
+      globalIdentity: 'not_applicable',
+      reason: 'tomtom_identity_unverified',
+    };
+  }
+
   before(async () => {
     assertSafeTestDatabase();
     pool = require('../src/db/pool').getPool();
@@ -466,6 +500,199 @@ describe('TomTom intervention PostgreSQL', { skip: !RUN }, () => {
     assert.equal(rows[0].reserved_cost_micro_usd, null);
     assert.equal(rows[0].reserved_api_calls, null);
     assert.equal(rows[0].metadata.financial_identity, 'unverified');
+  });
+
+  it('persists first unverified call with an external run ID as an intervention', async () => {
+    const f = await fixture();
+    const searchId = await makeSearch(f.userId, 'unverified-first');
+    const service = require('../src/services/quotaService');
+    const result = await service.markPendingRemote(
+      f.userId, searchId, 'tomtom', unverifiedReservation(f), unverifiedMetrics(`task-${searchId}`)
+    );
+    assert.equal(result.status, 'intervention');
+    const { rows } = await pool.query(
+      `SELECT status,external_run_id,period_start,reserved_results,reserved_cost_micro_usd,
+              reserved_api_calls,metadata
+       FROM pending_remote_executions WHERE user_id=$1 AND search_id=$2 AND provider_code='tomtom'`,
+      [f.userId, searchId]
+    );
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].status, 'intervention');
+    assert.equal(rows[0].external_run_id, `task-${searchId}`);
+    assert.equal(rows[0].period_start, null);
+    assert.equal(rows[0].reserved_results, null);
+    assert.equal(rows[0].reserved_cost_micro_usd, null);
+    assert.equal(rows[0].reserved_api_calls, null);
+    assert.equal(rows[0].metadata.financial_identity, 'unverified');
+  });
+
+  it('retries the same unverified call idempotently without changing intervention details', async () => {
+    const f = await fixture();
+    const searchId = await makeSearch(f.userId, 'unverified-retry');
+    const service = require('../src/services/quotaService');
+    const reservation = unverifiedReservation(f);
+    const metrics = unverifiedMetrics(`task-${searchId}`);
+    const first = await service.markPendingRemote(f.userId, searchId, 'tomtom', reservation, metrics);
+    const sentinelTime = new Date('2026-12-03T12:34:56.000Z');
+    await pool.query(
+      `UPDATE pending_remote_executions SET last_error='financial-review-required',next_attempt_at=$2
+       WHERE user_id=$1 AND search_id=$3 AND provider_code='tomtom'`, [f.userId, sentinelTime, searchId]
+    );
+
+    const retry = await service.markPendingRemote(f.userId, searchId, 'tomtom', reservation, metrics);
+    assert.equal(retry.id, first.id);
+    assert.equal(retry.status, 'intervention');
+    const { rows } = await pool.query(
+      `SELECT status,external_run_id,period_start,reserved_results,reserved_cost_micro_usd,
+              reserved_api_calls,last_error,next_attempt_at,metadata
+       FROM pending_remote_executions WHERE user_id=$1 AND search_id=$2 AND provider_code='tomtom'`,
+      [f.userId, searchId]
+    );
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].status, 'intervention');
+    assert.equal(rows[0].external_run_id, `task-${searchId}`);
+    assert.equal(rows[0].period_start, null);
+    assert.equal(rows[0].reserved_results, null);
+    assert.equal(rows[0].reserved_cost_micro_usd, null);
+    assert.equal(rows[0].reserved_api_calls, null);
+    assert.equal(rows[0].last_error, 'financial-review-required');
+    assert.equal(new Date(rows[0].next_attempt_at).getTime(), sentinelTime.getTime());
+    assert.equal(rows[0].metadata.financial_identity, 'unverified');
+    assert.equal(rows[0].metadata.financial_identity_reason, 'original financial event is unavailable');
+    const events = await pool.query(
+      `SELECT COUNT(*)::int AS count FROM provider_usage_events WHERE search_id=$1 AND provider_code='tomtom'`,
+      [searchId]
+    );
+    assert.equal(Number(events.rows[0].count), 0);
+  });
+
+  it('keeps unverified intervention when a retry first supplies the external run ID', async () => {
+    const f = await fixture();
+    const searchId = await makeSearch(f.userId, 'unverified-run-id');
+    const service = require('../src/services/quotaService');
+    const reservation = unverifiedReservation(f);
+    const first = await service.markPendingRemote(
+      f.userId, searchId, 'tomtom', reservation, unverifiedMetrics()
+    );
+    assert.equal(first.status, 'intervention');
+    const sentinelTime = new Date('2026-12-03T13:45:00.000Z');
+    await pool.query(
+      `UPDATE pending_remote_executions SET last_error='unverified-awaiting-evidence',next_attempt_at=$2
+       WHERE user_id=$1 AND search_id=$3 AND provider_code='tomtom'`, [f.userId, sentinelTime, searchId]
+    );
+
+    const retry = await service.markPendingRemote(
+      f.userId, searchId, 'tomtom', reservation, unverifiedMetrics(`task-${searchId}`)
+    );
+    assert.equal(retry.id, first.id);
+    assert.equal(retry.status, 'intervention');
+    const { rows } = await pool.query(
+      `SELECT status,external_run_id,period_start,reserved_results,reserved_cost_micro_usd,
+              reserved_api_calls,last_error,next_attempt_at,metadata
+       FROM pending_remote_executions WHERE user_id=$1 AND search_id=$2 AND provider_code='tomtom'`,
+      [f.userId, searchId]
+    );
+    assert.equal(rows[0].status, 'intervention');
+    assert.equal(rows[0].external_run_id, `task-${searchId}`);
+    assert.equal(rows[0].period_start, null);
+    assert.equal(rows[0].reserved_results, null);
+    assert.equal(rows[0].reserved_cost_micro_usd, null);
+    assert.equal(rows[0].reserved_api_calls, null);
+    assert.equal(rows[0].last_error, 'unverified-awaiting-evidence');
+    assert.equal(new Date(rows[0].next_attempt_at).getTime(), sentinelTime.getTime());
+    assert.equal(rows[0].metadata.financial_identity, 'unverified');
+  });
+
+  it('does not replace a verified pending row with an unverified retry', async () => {
+    const f = await fixture();
+    const service = require('../src/services/quotaService');
+    const searchId = f.searchId;
+    const taskId = `verified-task-${searchId}`;
+    const pending = await service.markPendingRemote(f.userId, searchId, 'tomtom', f.reserve, {
+      externalRunId: taskId,
+    });
+    assert.equal(pending.status, 'pending');
+    await assert.rejects(
+      service.markPendingRemote(f.userId, searchId, 'tomtom', unverifiedReservation(f), unverifiedMetrics(taskId)),
+      { code: 'PENDING_REMOTE_RESERVATION_CONFLICT' }
+    );
+    const { rows } = await pool.query(
+      `SELECT status,external_run_id,period_start,reserved_results,reserved_cost_micro_usd,
+              reserved_api_calls,metadata
+       FROM pending_remote_executions WHERE user_id=$1 AND search_id=$2 AND provider_code='tomtom'`,
+      [f.userId, searchId]
+    );
+    assert.equal(rows[0].status, 'pending');
+    assert.equal(rows[0].external_run_id, taskId);
+    assert.equal(rows[0].metadata.financial_identity, 'recorded');
+    assert.equal(new Date(rows[0].period_start).getTime(), new Date(f.period.periodStart).getTime());
+    assert.equal(Number(rows[0].reserved_results), Number(f.reserve.reservedResults));
+    assert.equal(String(rows[0].reserved_cost_micro_usd), String(f.reserve.reservedCostMicroUsd));
+    assert.equal(Number(rows[0].reserved_api_calls), Number(f.reserve.reservedApiCalls));
+    const events = await pool.query(
+      `SELECT event_type,COUNT(*)::int AS count FROM provider_usage_events
+       WHERE search_id=$1 AND provider_code='tomtom' GROUP BY event_type`, [searchId]
+    );
+    assert.deepEqual(events.rows, [{ event_type: 'reserve', count: 1 }]);
+  });
+
+  it('still promotes a verified intervention when its external run ID arrives', async () => {
+    const f = await fixture();
+    const service = require('../src/services/quotaService');
+    const taskId = `verified-task-${f.searchId}`;
+    const result = await service.markPendingRemote(f.userId, f.searchId, 'tomtom', f.reserve, {
+      unknownRemote: true, allowMissingId: true, reason: 'temporary_remote_id_delay',
+    });
+    assert.equal(result.status, 'intervention');
+    const promoted = await service.markPendingRemote(f.userId, f.searchId, 'tomtom', f.reserve, {
+      externalRunId: taskId,
+    });
+    assert.equal(promoted.status, 'pending');
+    const { rows } = await pool.query(
+      `SELECT status,external_run_id,period_start,reserved_results,reserved_cost_micro_usd,
+              reserved_api_calls,metadata
+       FROM pending_remote_executions WHERE user_id=$1 AND search_id=$2 AND provider_code='tomtom'`,
+      [f.userId, f.searchId]
+    );
+    assert.equal(rows[0].status, 'pending');
+    assert.equal(rows[0].external_run_id, taskId);
+    assert.equal(rows[0].metadata.financial_identity, 'recorded');
+    assert.equal(new Date(rows[0].period_start).getTime(), new Date(f.period.periodStart).getTime());
+    assert.equal(Number(rows[0].reserved_results), Number(f.reserve.reservedResults));
+    assert.equal(String(rows[0].reserved_cost_micro_usd), String(f.reserve.reservedCostMicroUsd));
+    assert.equal(Number(rows[0].reserved_api_calls), Number(f.reserve.reservedApiCalls));
+  });
+
+  it('verified retries preserve original financial amounts and ledger events', async () => {
+    const f = await fixture();
+    const service = require('../src/services/quotaService');
+    const taskId = `verified-task-${f.searchId}`;
+    const metrics = { externalRunId: taskId };
+    const first = await service.markPendingRemote(f.userId, f.searchId, 'tomtom', f.reserve, metrics);
+    const retry = await service.markPendingRemote(f.userId, f.searchId, 'tomtom', f.reserve, metrics);
+    assert.equal(first.id, retry.id);
+    const { rows } = await pool.query(
+      `SELECT status,period_start,reserved_results,reserved_cost_micro_usd,reserved_api_calls
+       FROM pending_remote_executions WHERE user_id=$1 AND search_id=$2 AND provider_code='tomtom'`,
+      [f.userId, f.searchId]
+    );
+    assert.equal(rows[0].status, 'pending');
+    assert.equal(new Date(rows[0].period_start).getTime(), new Date(f.period.periodStart).getTime());
+    assert.equal(Number(rows[0].reserved_results), Number(f.reserve.reservedResults));
+    assert.equal(String(rows[0].reserved_cost_micro_usd), String(f.reserve.reservedCostMicroUsd));
+    assert.equal(Number(rows[0].reserved_api_calls), Number(f.reserve.reservedApiCalls));
+    const events = await pool.query(
+      `SELECT event_type,COUNT(*)::int AS count FROM provider_usage_events
+       WHERE search_id=$1 AND provider_code='tomtom' GROUP BY event_type`, [f.searchId]
+    );
+    assert.deepEqual(events.rows, [{ event_type: 'reserve', count: 1 }]);
+    const { rows: usage } = await pool.query(
+      `SELECT results_reserved,cost_micro_usd_reserved,api_calls_reserved FROM provider_usage
+       WHERE user_id=$1 AND provider_code='tomtom' AND period_start=$2`, [f.userId, f.period.periodStart]
+    );
+    assert.equal(Number(usage[0].results_reserved), Number(f.reserve.reservedResults));
+    assert.equal(String(usage[0].cost_micro_usd_reserved), String(f.reserve.reservedCostMicroUsd));
+    assert.equal(Number(usage[0].api_calls_reserved), Number(f.reserve.reservedApiCalls));
   });
 
   it('concurrent orphan recoveries create one intervention and no duplicate reserve', async () => {

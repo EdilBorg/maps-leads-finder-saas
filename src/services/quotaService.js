@@ -491,6 +491,12 @@ async function markPendingRemote(userId, searchId, providerCode, reservation, me
          END,
          status = CASE
            WHEN pending_remote_executions.provider_code = 'tomtom'
+             AND (
+               pending_remote_executions.metadata->>'financial_identity' = 'unverified'
+               OR EXCLUDED.metadata->>'financial_identity' = 'unverified'
+             )
+             THEN 'intervention'
+           WHEN pending_remote_executions.provider_code = 'tomtom'
              AND EXCLUDED.status = 'intervention'
              AND pending_remote_executions.external_run_id IS NULL
              THEN 'intervention'
@@ -500,6 +506,12 @@ async function markPendingRemote(userId, searchId, providerCode, reservation, me
            ELSE pending_remote_executions.status
          END,
          next_attempt_at = CASE
+           WHEN pending_remote_executions.provider_code = 'tomtom'
+             AND (
+               pending_remote_executions.metadata->>'financial_identity' = 'unverified'
+               OR EXCLUDED.metadata->>'financial_identity' = 'unverified'
+             )
+             THEN pending_remote_executions.next_attempt_at
            WHEN EXCLUDED.status = 'intervention'
              AND pending_remote_executions.external_run_id IS NULL
              THEN clock_timestamp()
@@ -509,6 +521,12 @@ async function markPendingRemote(userId, searchId, providerCode, reservation, me
            ELSE pending_remote_executions.next_attempt_at
          END,
          last_error = CASE
+           WHEN pending_remote_executions.provider_code = 'tomtom'
+             AND (
+               pending_remote_executions.metadata->>'financial_identity' = 'unverified'
+               OR EXCLUDED.metadata->>'financial_identity' = 'unverified'
+             )
+             THEN COALESCE(pending_remote_executions.last_error, EXCLUDED.last_error)
            WHEN EXCLUDED.status = 'intervention'
              AND pending_remote_executions.external_run_id IS NULL
              THEN 'tomtom_outcome_uncertain: manual evidence required'
@@ -520,9 +538,9 @@ async function markPendingRemote(userId, searchId, providerCode, reservation, me
          updated_at = clock_timestamp()
        WHERE pending_remote_executions.user_id = EXCLUDED.user_id
          AND pending_remote_executions.period_start IS NOT DISTINCT FROM EXCLUDED.period_start
-         AND pending_remote_executions.reserved_results = EXCLUDED.reserved_results
-         AND pending_remote_executions.reserved_cost_micro_usd = EXCLUDED.reserved_cost_micro_usd
-         AND pending_remote_executions.reserved_api_calls = EXCLUDED.reserved_api_calls
+         AND pending_remote_executions.reserved_results IS NOT DISTINCT FROM EXCLUDED.reserved_results
+         AND pending_remote_executions.reserved_cost_micro_usd IS NOT DISTINCT FROM EXCLUDED.reserved_cost_micro_usd
+         AND pending_remote_executions.reserved_api_calls IS NOT DISTINCT FROM EXCLUDED.reserved_api_calls
          AND pending_remote_executions.unit_cost_micro_usd IS NOT DISTINCT FROM EXCLUDED.unit_cost_micro_usd
          AND pending_remote_executions.fixed_execution_cost_micro_usd IS NOT DISTINCT FROM EXCLUDED.fixed_execution_cost_micro_usd
          AND pending_remote_executions.include_fixed_cost = EXCLUDED.include_fixed_cost
