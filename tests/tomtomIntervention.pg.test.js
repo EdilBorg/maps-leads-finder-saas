@@ -307,7 +307,7 @@ describe('TomTom intervention PostgreSQL', { skip: !RUN }, () => {
       [f.searchId]
     );
     assert.equal(rows[0].period_start, null);
-    assert.equal(Number(rows[0].reserved_results), 0);
+    assert.equal(rows[0].reserved_results, null);
     assert.equal(rows[0].metadata.financial_identity, 'unverified');
     await assert.rejects(
       require('../src/services/tomtomInterventionService').resolveTomTomIntervention({
@@ -353,6 +353,119 @@ describe('TomTom intervention PostgreSQL', { skip: !RUN }, () => {
     assert.equal(Number(financial.rows[0].results_reserved), Number(f.reserve.reservedResults));
     assert.equal(String(financial.rows[0].cost_micro_usd_reserved), String(BigInt(f.reserve.reservedCostMicroUsd) - 1n));
     assert.equal(Number(financial.rows[0].api_calls_reserved), Number(f.reserve.reservedApiCalls));
+  });
+
+  it('rejects unverified financial identity when period_start is populated', async () => {
+    const f = await fixture();
+    const { rows } = await pool.query(
+      `SELECT id FROM pending_remote_executions WHERE search_id=$1 AND provider_code='tomtom'`, [f.searchId]
+    );
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      await assert.rejects(client.query(
+        `UPDATE pending_remote_executions
+         SET metadata=metadata || '{"financial_identity":"unverified"}'::jsonb,
+             status='intervention',period_start=$2,
+             reserved_results=NULL,reserved_cost_micro_usd=NULL,reserved_api_calls=NULL
+         WHERE id=$1`, [rows[0].id, f.period.periodStart]
+      ), (err) => err.code === '23514' && err.constraint === 'pending_remote_period_identity_check');
+    } finally {
+      await client.query('ROLLBACK');
+      client.release();
+    }
+  });
+
+  it('accepts unverified financial identity only with a null period and null amounts', async () => {
+    const f = await fixture();
+    const { rows } = await pool.query(
+      `SELECT id FROM pending_remote_executions WHERE search_id=$1 AND provider_code='tomtom'`, [f.searchId]
+    );
+    const updated = await pool.query(
+      `UPDATE pending_remote_executions
+       SET metadata=metadata || '{"financial_identity":"unverified"}'::jsonb,
+           status='intervention',period_start=NULL,
+           reserved_results=NULL,reserved_cost_micro_usd=NULL,reserved_api_calls=NULL
+       WHERE id=$1
+       RETURNING status,period_start,reserved_results,reserved_cost_micro_usd,reserved_api_calls`, [rows[0].id]
+    );
+    assert.equal(updated.rows[0].status, 'intervention');
+    assert.equal(updated.rows[0].period_start, null);
+    assert.equal(updated.rows[0].reserved_results, null);
+    assert.equal(updated.rows[0].reserved_cost_micro_usd, null);
+    assert.equal(updated.rows[0].reserved_api_calls, null);
+  });
+
+  it('rejects verified financial identity without a period', async () => {
+    const f = await fixture();
+    const { rows } = await pool.query(
+      `SELECT id FROM pending_remote_executions WHERE search_id=$1 AND provider_code='tomtom'`, [f.searchId]
+    );
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      await assert.rejects(client.query(
+        `UPDATE pending_remote_executions
+         SET metadata=metadata || '{"financial_identity":"verified"}'::jsonb,
+             period_start=NULL,reserved_results=100,reserved_cost_micro_usd=0,reserved_api_calls=1
+         WHERE id=$1`, [rows[0].id]
+      ), (err) => err.code === '23514' && err.constraint === 'pending_remote_period_identity_check');
+    } finally {
+      await client.query('ROLLBACK');
+      client.release();
+    }
+  });
+
+  it('requires a financial period for other remote providers', async () => {
+    const f = await fixture();
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      await assert.rejects(client.query(
+        `INSERT INTO pending_remote_executions (
+           user_id,search_id,provider_code,status,external_run_id,period_start,
+           reserved_results,reserved_cost_micro_usd,reserved_api_calls,metadata
+         ) VALUES ($1,$2,'dataforseo','pending','task-test',NULL,700,0,1,'{}'::jsonb)`,
+        [f.userId, f.searchId]
+      ), (err) => err.code === '23514' && err.constraint === 'pending_remote_period_identity_check');
+    } finally {
+      await client.query('ROLLBACK');
+      client.release();
+    }
+  });
+
+  it('persists null financial identity fields when markPendingRemote receives an unverified period', async () => {
+    const f = await fixture();
+    const { rows: searchRows } = await pool.query(
+      `INSERT INTO searches (user_id,query,location,status) VALUES ($1,'unverified','loc','running') RETURNING id`,
+      [f.userId]
+    );
+    const searchId = searchRows[0].id;
+    searches.push(searchId);
+    await require('../src/services/quotaService').markPendingRemote(f.userId, searchId, 'tomtom', {
+      periodStart: '2026-12-03T00:00:00.000Z',
+      reservedResults: 100,
+      reservedCostMicroUsd: '2500',
+      reservedApiCalls: 1,
+      global: { unlimited: true, reservedCalls: 1 },
+    }, {
+      unknownRemote: true,
+      allowMissingId: true,
+      financialIdentity: 'unverified',
+      financialIdentityReason: 'test identity is unverified',
+      globalIdentity: 'not_applicable',
+    });
+    const { rows } = await pool.query(
+      `SELECT status,period_start,reserved_results,reserved_cost_micro_usd,reserved_api_calls,metadata
+       FROM pending_remote_executions WHERE user_id=$1 AND search_id=$2 AND provider_code='tomtom'`,
+      [f.userId, searchId]
+    );
+    assert.equal(rows[0].status, 'intervention');
+    assert.equal(rows[0].period_start, null);
+    assert.equal(rows[0].reserved_results, null);
+    assert.equal(rows[0].reserved_cost_micro_usd, null);
+    assert.equal(rows[0].reserved_api_calls, null);
+    assert.equal(rows[0].metadata.financial_identity, 'unverified');
   });
 
   it('concurrent orphan recoveries create one intervention and no duplicate reserve', async () => {

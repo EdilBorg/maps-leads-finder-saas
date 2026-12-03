@@ -446,8 +446,10 @@ async function markPendingRemote(userId, searchId, providerCode, reservation, me
     },
   };
   const unverifiedFinancialIdentity = financialIdentity === 'unverified';
+  const persistedPeriodStart = canOmitPeriod ? null : reservation.periodStart;
 
-  const incomingStatus = unknownRemote && metrics.deferredIntervention !== true ? 'intervention' : 'pending';
+  const incomingStatus = unverifiedFinancialIdentity
+    || (unknownRemote && metrics.deferredIntervention !== true) ? 'intervention' : 'pending';
   const incomingRunId = externalRunId ? String(externalRunId) : null;
 
   const externalClient = options.client || null;
@@ -537,7 +539,7 @@ async function markPendingRemote(userId, searchId, providerCode, reservation, me
         providerCode,
         incomingStatus,
         incomingRunId,
-        reservation.periodStart,
+        persistedPeriodStart,
         unverifiedFinancialIdentity ? null : (reservation.reservedResults || 0),
         unverifiedFinancialIdentity ? null : String(reservation.reservedCostMicroUsd || 0),
         unverifiedFinancialIdentity ? null : (reservation.reservedApiCalls || 0),
