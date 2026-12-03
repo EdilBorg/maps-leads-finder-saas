@@ -155,6 +155,84 @@ describe('DataForSEO recovery transaction PostgreSQL', { skip: !shouldRunDbInteg
     } finally { await cleanup(f.userId); }
   });
 
+  it('enriquece a linha principal sem perder raw_payload antigo nem dados SQL válidos', async () => {
+    const f = await fixture({
+      existing: [{
+        name: 'Cafe Central', address: 'Av. Julius Nyerere 10',
+        raw: { source: 'historical', placeId: 'old-place', photoUrl: 'old-photo', oldOnly: { keep: true }, sources: ['legacy'] },
+      }],
+    });
+    try {
+      await pool.query(
+        `INSERT INTO provider_usage (user_id,provider_code,period_start,period_end)
+         VALUES ($1,'dataforseo',$2,$2::timestamptz+INTERVAL '1 day')`,
+        [f.userId, f.run.period_start]
+      );
+      await reconciler.resolveSuccess(f.run, {
+        leads: [{
+          name: 'Cafe Central Updated', address: 'Av. Julius Nyerere 10',
+          phone: '+258841234567', externalId: 'place-123', sourceProvider: 'dataforseo',
+          raw: {
+            placeId: 'new-place', photoUrl: 'new-photo', googleMapsUrl: 'https://maps.test/place-123',
+            recoveredOnly: { keep: true }, sources: ['dataforseo'],
+          },
+        }], results: 1, apiCalls: 1, costMicroUsd: '0',
+      });
+      const rows = await pool.query(
+        `SELECT id,name,phone,external_id,source_provider,raw_payload
+         FROM search_results WHERE search_id=$1`, [f.searchId]
+      );
+      assert.equal(rows.rows.length, 1);
+      assert.equal(rows.rows[0].name, 'Cafe Central');
+      assert.equal(rows.rows[0].phone, '+258841234567');
+      assert.equal(rows.rows[0].external_id, 'place-123');
+      assert.equal(rows.rows[0].source_provider, 'dataforseo');
+      assert.deepEqual(rows.rows[0].raw_payload, {
+        source: 'historical', placeId: 'old-place', photoUrl: 'old-photo',
+        oldOnly: { keep: true }, recoveredOnly: { keep: true },
+        googleMapsUrl: 'https://maps.test/place-123', sources: ['legacy', 'dataforseo'],
+      });
+    } finally { await cleanup(f.userId); }
+  });
+
+  it('mantém campos SQL e metadados persistidos quando a recuperação traz valores diferentes', async () => {
+    const f = await fixture({ existing: [{
+      name: 'Primary Cafe', address: 'Old Address', phone: '+258841111111',
+      email: 'old@example.test', website: 'https://old.example.test', rating: 4.7,
+      reviewsCount: 90, externalId: 'stable-id',
+      raw: { placeId: 'stable-place', photoUrl: 'stable-photo', googleMapsUrl: 'https://maps.test/stable', retained: true },
+    }] });
+    try {
+      await pool.query(
+        `INSERT INTO provider_usage (user_id,provider_code,period_start,period_end)
+         VALUES ($1,'dataforseo',$2,$2::timestamptz+INTERVAL '1 day')`,
+        [f.userId, f.run.period_start]
+      );
+      await reconciler.resolveSuccess(f.run, {
+        leads: [{
+          name: 'Different Cafe', address: 'New Address', phone: '+258842222222',
+          email: 'new@example.test', website: 'https://new.example.test', rating: 3.1,
+          reviewsCount: 2, externalId: 'stable-id', sourceProvider: 'dataforseo',
+          raw: { placeId: 'new-place', photoUrl: 'new-photo', googleMapsUrl: 'https://maps.test/new' },
+        }], results: 1, apiCalls: 1, costMicroUsd: '0',
+      });
+      const rows = await pool.query(
+        `SELECT name,address,phone,email,website,rating,reviews_count,external_id,raw_payload
+         FROM search_results WHERE search_id=$1`, [f.searchId]
+      );
+      assert.equal(rows.rows.length, 1);
+      const row = rows.rows[0];
+      assert.deepEqual(
+        [row.name,row.address,row.phone,row.email,row.website,Number(row.rating),row.reviews_count,row.external_id],
+        ['Primary Cafe','Old Address','+258841111111','old@example.test','https://old.example.test',4.7,90,'stable-id']
+      );
+      assert.deepEqual(row.raw_payload, {
+        placeId: 'stable-place', photoUrl: 'stable-photo', googleMapsUrl: 'https://maps.test/stable',
+        retained: true, sources: ['dataforseo'],
+      });
+    } finally { await cleanup(f.userId); }
+  });
+
   it('preserva linhas históricas duplicadas e conta as linhas efetivamente persistidas', async () => {
     const f = await fixture({
       reserved: 5,
@@ -205,8 +283,32 @@ describe('DataForSEO recovery transaction PostgreSQL', { skip: !shouldRunDbInteg
       assert.equal(rows.rows[0].n, 1);
       const hold = await pool.query('SELECT committed_count FROM lead_quota_holds WHERE search_id=$1', [f.searchId]);
       assert.equal(hold.rows[0].committed_count, 1);
+      const search = await pool.query('SELECT total_after_filters FROM searches WHERE id=$1', [f.searchId]);
+      assert.equal(search.rows[0].total_after_filters, 1);
       const ledger = await pool.query('SELECT results_used FROM provider_usage WHERE user_id=$1 AND provider_code=$2', [f.userId, 'dataforseo']);
       assert.equal(ledger.rows[0].results_used, 1);
+    } finally { await cleanup(f.userId); }
+  });
+
+  it('falha fechado quando linhas ou contagem histórica divergem da quota confirmada', async () => {
+    const f = await fixture({ existing: [{ name: 'Prior Cafe', address: 'Rua 1' }] });
+    try {
+      await pool.query(
+        `UPDATE lead_quota_holds SET status='committed',committed_count=2 WHERE search_id=$1`, [f.searchId]
+      );
+      await pool.query(`UPDATE searches SET total_after_filters=2 WHERE id=$1`, [f.searchId]);
+      await assert.rejects(reconciler.resolveSuccess(f.run, {
+        leads: [
+          { name: 'Prior Cafe', address: 'Rua 1' },
+          { name: 'New Cafe', address: 'Rua 2', sourceProvider: 'dataforseo' },
+        ], results: 2, apiCalls: 1, costMicroUsd: '0',
+      }), { code: 'LEAD_QUOTA_IDEMPOTENCY_MISMATCH' });
+      const rows = await pool.query('SELECT COUNT(*)::int AS n FROM search_results WHERE search_id=$1', [f.searchId]);
+      assert.equal(rows.rows[0].n, 1);
+      const search = await pool.query('SELECT total_after_filters FROM searches WHERE id=$1', [f.searchId]);
+      assert.equal(search.rows[0].total_after_filters, 2);
+      const execution = await pool.query('SELECT status FROM pending_remote_executions WHERE id=$1', [f.run.id]);
+      assert.equal(execution.rows[0].status, 'reconciling');
     } finally { await cleanup(f.userId); }
   });
 
@@ -246,6 +348,29 @@ describe('DataForSEO recovery transaction PostgreSQL', { skip: !shouldRunDbInteg
       }), { code: 'LEAD_QUOTA_MISSING_HOLD' });
       const rows = await pool.query('SELECT COUNT(*)::int AS n FROM search_results WHERE search_id=$1', [f.searchId]);
       assert.equal(rows.rows[0].n, 0);
+      const execution = await pool.query('SELECT status FROM pending_remote_executions WHERE id=$1', [f.run.id]);
+      assert.equal(execution.rows[0].status, 'reconciling');
+    } finally { await cleanup(f.userId); }
+  });
+
+  it('não entrega leads novos quando a reserva comercial foi libertada', async () => {
+    const f = await fixture();
+    try {
+      await pool.query(`UPDATE lead_quota_holds SET status='released' WHERE search_id=$1`, [f.searchId]);
+      await pool.query(
+        `INSERT INTO provider_usage (user_id,provider_code,period_start,period_end)
+         VALUES ($1,'dataforseo',$2,$2::timestamptz+INTERVAL '1 day')`,
+        [f.userId, f.run.period_start]
+      );
+      await assert.rejects(reconciler.resolveSuccess(f.run, {
+        leads: [{ name: 'Released Hold', sourceProvider: 'dataforseo' }],
+        results: 1, apiCalls: 1, costMicroUsd: '0',
+      }), { code: 'LEAD_QUOTA_MISSING_HOLD' });
+      const rows = await pool.query('SELECT COUNT(*)::int AS n FROM search_results WHERE search_id=$1', [f.searchId]);
+      assert.equal(rows.rows[0].n, 0);
+      const hold = await pool.query('SELECT status,committed_count FROM lead_quota_holds WHERE search_id=$1', [f.searchId]);
+      assert.equal(hold.rows[0].status, 'released');
+      assert.equal(hold.rows[0].committed_count, 0);
       const execution = await pool.query('SELECT status FROM pending_remote_executions WHERE id=$1', [f.run.id]);
       assert.equal(execution.rows[0].status, 'reconciling');
     } finally { await cleanup(f.userId); }
@@ -334,6 +459,37 @@ describe('DataForSEO recovery transaction PostgreSQL', { skip: !shouldRunDbInteg
       );
       await assert.rejects(reconciler.resolveSuccess(f.run, {
         leads: [{ name: 'Financial Rollback', sourceProvider: 'dataforseo' }], results: 1, apiCalls: 1, costMicroUsd: '0',
+      }), /intentional reconciliation test failure/);
+      const rows = await pool.query('SELECT COUNT(*)::int AS n FROM search_results WHERE search_id=$1', [f.searchId]);
+      assert.equal(rows.rows[0].n, 0);
+      const hold = await pool.query('SELECT status,committed_count FROM lead_quota_holds WHERE search_id=$1', [f.searchId]);
+      assert.equal(hold.rows[0].status, 'held');
+      assert.equal(hold.rows[0].committed_count, 0);
+      const usage = await pool.query('SELECT results_used FROM provider_usage WHERE user_id=$1 AND provider_code=$2', [f.userId, 'dataforseo']);
+      assert.equal(usage.rows[0].results_used, 0);
+      const execution = await pool.query('SELECT status FROM pending_remote_executions WHERE id=$1', [f.run.id]);
+      assert.equal(execution.rows[0].status, 'reconciling');
+    } finally {
+      if (removeTrigger) await removeTrigger();
+      await cleanup(f.userId);
+    }
+  });
+
+  it('faz rollback total quando a resolução da execução remota falha', async () => {
+    const f = await fixture();
+    let removeTrigger;
+    try {
+      await pool.query(
+        `INSERT INTO provider_usage (user_id,provider_code,period_start,period_end)
+         VALUES ($1,'dataforseo',$2,$2::timestamptz+INTERVAL '1 day')`,
+        [f.userId, f.run.period_start]
+      );
+      removeTrigger = await installFailureTrigger(
+        'pending_remote_executions', f.searchId.replace(/-/g, ''), `NEW.id = '${f.run.id}'::uuid AND NEW.status = 'resolved'`
+      );
+      await assert.rejects(reconciler.resolveSuccess(f.run, {
+        leads: [{ name: 'Remote Resolution Failure', sourceProvider: 'dataforseo' }],
+        results: 1, apiCalls: 1, costMicroUsd: '0',
       }), /intentional reconciliation test failure/);
       const rows = await pool.query('SELECT COUNT(*)::int AS n FROM search_results WHERE search_id=$1', [f.searchId]);
       assert.equal(rows.rows[0].n, 0);

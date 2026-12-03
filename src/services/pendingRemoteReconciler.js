@@ -235,7 +235,11 @@ async function resolveSuccess(row, actual) {
              website = COALESCE(website, $6), rating = COALESCE(rating, $7),
              reviews_count = COALESCE(reviews_count, $8), category = COALESCE(category, $9),
              lat = COALESCE(lat, $10), lng = COALESCE(lng, $11),
-             raw_payload = $12::jsonb || raw_payload,
+             -- mergeLeads has already merged recovered raw first and persisted
+             -- raw second, preserving existing values while retaining new keys
+             -- and unioning sources. Do not overlay the old JSONB a second time:
+             -- PostgreSQL's right-hand object wins collisions.
+             raw_payload = $12::jsonb,
              source_provider = COALESCE(source_provider, $13),
              external_id = COALESCE(external_id, $14)
            WHERE id = $1 AND search_id = $15`,
@@ -260,8 +264,12 @@ async function resolveSuccess(row, actual) {
       if (hold.rows[0] && hold.rows[0].status === 'committed') {
         // A committed search can only replay its prior delivered count. It may
         // not acquire additional results after commercial consumption closed.
-        if (existing.rows.length < Number(hold.rows[0].committed_count)) {
-          const err = new Error('Persisted search results are below the previously committed commercial delivery');
+        const committedCount = Number(hold.rows[0].committed_count);
+        if (existing.rows.length !== committedCount
+          || Number(search.total_after_filters) !== committedCount) {
+          const err = new Error(
+            'Persisted search result rows and total_after_filters must match the previously committed commercial delivery'
+          );
           err.code = 'LEAD_QUOTA_IDEMPOTENCY_MISMATCH';
           throw err;
         }
@@ -290,18 +298,28 @@ async function resolveSuccess(row, actual) {
           deliveredCount: hold.rows[0].committed_count,
         });
       }
-      const totalAfterFilters = hold.rows[0] && hold.rows[0].status === 'committed'
-        ? search.total_after_filters
-        : delivered;
-      await client.query(
-        `UPDATE searches SET
-           status = CASE WHEN status IN ('running', 'failed', 'partial') THEN 'completed' ELSE status END,
-           total_after_filters = $2,
-           completed_at = CASE WHEN status IN ('running', 'failed', 'partial') THEN NOW() ELSE completed_at END,
-           error_summary = CASE WHEN status IN ('running', 'failed', 'partial') THEN NULL ELSE error_summary END
-         WHERE id = $1 AND user_id = $3 AND status <> 'cancelled'`,
-        [row.search_id, totalAfterFilters, row.user_id]
-      );
+      if (hold.rows[0] && hold.rows[0].status === 'committed') {
+        // Replay validates and preserves the historical count; it never
+        // rewrites commercial delivery state after quota has been committed.
+        await client.query(
+          `UPDATE searches SET
+             status = CASE WHEN status IN ('running', 'failed', 'partial') THEN 'completed' ELSE status END,
+             completed_at = CASE WHEN status IN ('running', 'failed', 'partial') THEN NOW() ELSE completed_at END,
+             error_summary = CASE WHEN status IN ('running', 'failed', 'partial') THEN NULL ELSE error_summary END
+           WHERE id = $1 AND user_id = $2 AND status <> 'cancelled'`,
+          [row.search_id, row.user_id]
+        );
+      } else {
+        await client.query(
+          `UPDATE searches SET
+             status = CASE WHEN status IN ('running', 'failed', 'partial') THEN 'completed' ELSE status END,
+             total_after_filters = $2,
+             completed_at = CASE WHEN status IN ('running', 'failed', 'partial') THEN NOW() ELSE completed_at END,
+             error_summary = CASE WHEN status IN ('running', 'failed', 'partial') THEN NULL ELSE error_summary END
+           WHERE id = $1 AND user_id = $3 AND status <> 'cancelled'`,
+          [row.search_id, delivered, row.user_id]
+        );
+      }
     }
 
     if (row.period_start && (row.reserved_results != null || row.reserved_cost_micro_usd != null)) {
