@@ -1,7 +1,5 @@
 /**
- * Authorisation gate: trial vs paid quotas per provider.
- * Policy: if trial still available, prefer trial (does not consume paid quotas).
- * Paid path only when free_search_used or hold blocked for non-in-progress reasons.
+ * Authorisation gate: commercial search units are selected by searchQuotaService.
  * Global TomTom quota is always enforced, including trial.
  *
  * pendingRemote: when a remote provider may still bill after local cancel/fail,
@@ -96,16 +94,6 @@ async function authorizeAndReserve(client, {
         reserve: null,
       })),
       globalTomTom: global && !global.unlimited ? global : null,
-    };
-  }
-
-  if (hold.reason === 'FREE_SEARCH_IN_PROGRESS') {
-    return {
-      mode: 'denied',
-      reason: 'FREE_SEARCH_IN_PROGRESS',
-      message: 'Já existe uma pesquisa gratuita em curso. Aguarde ou tente mais tarde.',
-      holdToken: null,
-      providers: [],
     };
   }
 
@@ -284,7 +272,10 @@ async function commitProviderMetrics(userId, searchId, providerCode, reservation
   // Never commit actual=0 with pendingRemote via this path when we want to keep the reserve.
   // pendingRemote handling belongs in markPendingRemote / reconciler.
   if (pendingRemote) {
-    await markPendingRemote(userId, searchId, providerCode, reservation, metrics);
+    const pendingMetrics = providerCode === 'tomtom'
+      ? { ...metrics, unknownRemote: true, allowMissingId: true, reason: 'tomtom_discover_outcome_uncertain' }
+      : metrics;
+    await markPendingRemote(userId, searchId, providerCode, reservation, pendingMetrics);
     return { ok: true, pendingRemote: true };
   }
 
@@ -345,7 +336,8 @@ async function commitProviderMetrics(userId, searchId, providerCode, reservation
 
   // Normal path already committed usage. Mark any pending_remote_executions row resolved
   // WITHOUT a second commit (reconciler uses a different idempotency key).
-  if (providerCode === 'dataforseo' || providerCode === 'apify' || providerCode === 'brightdata') {
+  if (providerCode === 'dataforseo' || providerCode === 'apify'
+    || providerCode === 'brightdata' || providerCode === 'tomtom') {
     try {
       await resolvePendingRemoteAfterCommit(userId, searchId, providerCode, {
         results: Number.isFinite(actualResults) ? actualResults : 0,
@@ -385,7 +377,7 @@ async function resolvePendingRemoteAfterCommit(userId, searchId, providerCode, a
        updated_at = clock_timestamp(),
        last_error = NULL
      WHERE user_id = $1 AND search_id = $2 AND provider_code = $3
-       AND status = 'pending'
+       AND (status = 'pending' OR (provider_code = 'tomtom' AND status = 'intervention'))
        AND (lease_owner IS NULL OR lease_expires_at IS NULL OR lease_expires_at <= clock_timestamp())
      RETURNING id`,
     [
@@ -415,7 +407,8 @@ async function markPendingRemote(userId, searchId, providerCode, reservation, me
     err.code = 'PENDING_REMOTE_INVALID_SEARCH_ID';
     throw err;
   }
-  if (providerCode !== 'apify' && providerCode !== 'brightdata' && providerCode !== 'dataforseo') return null;
+  if (providerCode !== 'apify' && providerCode !== 'brightdata'
+    && providerCode !== 'dataforseo' && providerCode !== 'tomtom') return null;
 
   const externalRunId = metrics.externalRunId || metrics.runId || metrics.snapshotId || null;
   const unknownRemote = !externalRunId && (
@@ -442,7 +435,7 @@ async function markPendingRemote(userId, searchId, providerCode, reservation, me
     },
   };
 
-  const incomingStatus = unknownRemote ? 'intervention' : 'pending';
+  const incomingStatus = unknownRemote && metrics.deferredIntervention !== true ? 'intervention' : 'pending';
   const incomingRunId = externalRunId ? String(externalRunId) : null;
 
   const externalClient = options.client || null;
@@ -486,18 +479,28 @@ async function markPendingRemote(userId, searchId, providerCode, reservation, me
            ELSE pending_remote_executions.external_run_id
          END,
          status = CASE
+           WHEN pending_remote_executions.provider_code = 'tomtom'
+             AND EXCLUDED.status = 'intervention'
+             AND pending_remote_executions.external_run_id IS NULL
+             THEN 'intervention'
            WHEN pending_remote_executions.status = 'intervention'
              AND EXCLUDED.external_run_id IS NOT NULL
              THEN 'pending'
            ELSE pending_remote_executions.status
          END,
          next_attempt_at = CASE
+           WHEN EXCLUDED.status = 'intervention'
+             AND pending_remote_executions.external_run_id IS NULL
+             THEN clock_timestamp() + INTERVAL '100 years'
            WHEN pending_remote_executions.status = 'intervention'
              AND EXCLUDED.external_run_id IS NOT NULL
              THEN clock_timestamp()
            ELSE pending_remote_executions.next_attempt_at
          END,
          last_error = CASE
+           WHEN EXCLUDED.status = 'intervention'
+             AND pending_remote_executions.external_run_id IS NULL
+             THEN 'tomtom_outcome_uncertain: manual evidence required'
            WHEN pending_remote_executions.status = 'intervention'
              AND EXCLUDED.external_run_id IS NOT NULL
              THEN NULL
@@ -562,10 +565,24 @@ async function markPendingRemote(userId, searchId, providerCode, reservation, me
 }
 
 async function commitTrialGlobalTomTom(userId, searchId, globalReserve, metricsByProvider) {
-  if (!globalReserve || globalReserve.unlimited || !globalReserve.periodStart) return;
+  if (!globalReserve) return;
   // Discover quota only — ignore geocodeCalls
   let actual = 0;
   const tomtomMetrics = metricsByProvider && metricsByProvider.tomtom;
+  if (tomtomMetrics && tomtomMetrics.pendingRemote) {
+    await markPendingRemote(userId, searchId, 'tomtom', {
+      periodStart: globalReserve.periodStart || new Date().toISOString(),
+      reservedResults: 0, reservedCostMicroUsd: 0, reservedApiCalls: 0,
+      global: globalReserve.periodStart ? globalReserve : null,
+    }, {
+      ...tomtomMetrics,
+      unknownRemote: true,
+      allowMissingId: true,
+      reason: 'tomtom_discover_outcome_uncertain',
+    });
+    return { ok: true, pendingRemote: true };
+  }
+  if (globalReserve.unlimited || !globalReserve.periodStart) return;
   if (tomtomMetrics && Number.isFinite(tomtomMetrics.apiCalls)) {
     actual = Math.min(1, Math.max(0, Number(tomtomMetrics.apiCalls)));
   }
@@ -820,6 +837,28 @@ async function releaseAllReservations(userId, searchId, providers, {
         const client = await getPool().connect();
         try {
           await client.query('BEGIN');
+          const metrics = (p.metrics && typeof p.metrics === 'object') ? p.metrics : {};
+          const mayHaveStarted = p.pendingRemote === true || p.requestSent === true
+            || metrics.pendingRemote === true || metrics.requestSent === true
+            || p.errorCode === 'REMOTE_PERSIST_FAILED';
+          if (mayHaveStarted) {
+            await client.query(
+              `SELECT pg_advisory_xact_lock(hashtext($1::text), hashtext($2::text))`,
+              [String(searchId), 'tomtom']
+            );
+            const held = await markPendingRemote(userId, searchId, 'tomtom', p.reserve, {
+              ...metrics,
+              requestSent: true,
+              pendingRemote: true,
+              unknownRemote: true,
+              allowMissingId: true,
+              reason: 'tomtom_discover_outcome_uncertain',
+            }, { client });
+            if (!held || !held.id) throw new Error('TomTom pending intervention could not be persisted');
+            await client.query('COMMIT');
+            results.push({ providerCode: p.code, action: 'held_intervention', id: held.id });
+            continue;
+          }
           if (p.reserve.global && p.reserve.global.periodStart && !p.reserve.global.geo) {
             await providerUsageService.releaseGlobalTomTomCalls(
               p.reserve.global.periodStart,
@@ -944,7 +983,8 @@ async function getClientQuotaView(userId) {
   const proLimit = sub
     ? (Number(sub.maxSearchesPerMonth) > 0 ? Number(sub.maxSearchesPerMonth) : searchQuotaService.PRO_SEARCH_UNITS)
     : null;
-  const searchQuota = sub ? {
+  const proActive = Boolean(sub && String(sub.planName || '').trim().toLowerCase() === 'pro' && period);
+  const searchQuota = proActive ? {
     type: 'pro', limit: proLimit, used: proUsage.used, reserved: proUsage.reserved,
     remaining: Math.max(0, proLimit - proUsage.used - proUsage.reserved),
     periodStart: period && period.periodStart, periodEnd: period && period.periodEnd,
@@ -1029,7 +1069,8 @@ async function getClientQuotaView(userId) {
 
   return {
     trial: {
-      available: freeGranted && freeRemaining > 0,
+      available: !proActive && freeGranted && freeRemaining > 0,
+      usable: !proActive && freeGranted && freeRemaining > 0,
       used: freeUsage.used > 0,
       granted: freeGranted,
       grantedAt: u.free_search_granted_at || null,
@@ -1039,6 +1080,7 @@ async function getClientQuotaView(userId) {
       searchesRemaining: freeRemaining,
       renews: false,
       inProgress: freeUsage.reserved > 0,
+      reservedWhilePro: proActive,
     },
     subscription: sub ? {
       id: sub.id, status: sub.status, planId: sub.planId, planName: sub.planName,

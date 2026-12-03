@@ -13,7 +13,7 @@ describe('search quota PG integration', { skip: !RUN }, () => {
   const users = [];
   const searches = [];
 
-  async function makeUser({ legacy = false, pro = false } = {}) {
+  async function makeUser({ legacy = false, pro = false, proExpired = false } = {}) {
     const email = `sq-pg-${Date.now()}-${Math.random().toString(36).slice(2, 8)}@example.test`;
     const { rows } = legacy
       ? await pool.query(
@@ -28,7 +28,7 @@ describe('search quota PG integration', { skip: !RUN }, () => {
     users.push(userId);
     if (pro) {
       const start = new Date(Date.now() - 10 * 86400000);
-      const end = new Date(Date.now() + 20 * 86400000);
+      const end = new Date(Date.now() + (proExpired ? -10 : 20) * 86400000);
       await pool.query(
         `INSERT INTO subscriptions (user_id,plan_id,status,starts_at,ends_at,period_days)
          VALUES ($1,$2,'active',$3,$4,30)`, [userId, proPlanId, start.toISOString(), end.toISOString()]
@@ -152,5 +152,95 @@ describe('search quota PG integration', { skip: !RUN }, () => {
     assert.equal(view.usage.searchesLimit, 30);
     assert.equal(view.usage.searchesReserved, 2);
     assert.equal(view.usage.searchesAvailable, 28);
+  });
+
+  it('uses Pro first and preserves the five Free units in the database and API view', async () => {
+    const userId = await makeUser({ pro: true });
+    const searchId = await makeSearch(userId);
+    const result = await reserve(userId, searchId, 100);
+    assert.equal(result.ok, true);
+    assert.equal(result.quotaType, 'pro');
+    assert.equal((await quota.getQuotaUsage(userId, 'free')).used, 0);
+    assert.equal((await quota.getQuotaUsage(userId, 'free')).reserved, 0);
+    const view = await quotaService.getClientQuotaView(userId);
+    assert.equal(view.usage.quotaType, 'pro');
+    assert.equal(view.usage.searchesAvailable, 29);
+    assert.equal(view.trial.searchesRemaining, 5);
+    assert.equal(view.trial.available, false);
+  });
+
+  it('does not fall back to Free when active Pro has one unit and a two-unit request is made', async () => {
+    const userId = await makeUser({ pro: true });
+    const seedSearches = await Promise.all(Array.from({ length: 29 }, () => makeSearch(userId)));
+    const sub = await require('../src/services/subscriptionService').getActiveSubscription(userId);
+    const period = require('../src/services/subscriptionService').resolvePeriodWindow(sub);
+    for (const id of seedSearches) {
+      await pool.query(
+        `INSERT INTO search_quota_holds (user_id,search_id,quota_type,period_start,period_end,requested_limit,units,status,idempotency_key,committed_at)
+         VALUES ($1,$2,'pro',$3,$4,100,1,'committed',$5,NOW())`,
+        [userId, id, period.periodStart, period.periodEnd, `seed-pro-${id}`]
+      );
+    }
+    const searchId = await makeSearch(userId);
+    const result = await reserve(userId, searchId, 400);
+    assert.equal(result.ok, false);
+    assert.equal(result.reason, 'QUOTA_EXHAUSTED');
+    assert.equal((await quota.getQuotaUsage(userId, 'free')).used, 0);
+    assert.equal((await quota.getQuotaUsage(userId, 'free')).reserved, 0);
+  });
+
+  it('spends the last Pro unit on a one-unit request without touching Free', async () => {
+    const userId = await makeUser({ pro: true });
+    const seedSearches = await Promise.all(Array.from({ length: 29 }, () => makeSearch(userId)));
+    const sub = await require('../src/services/subscriptionService').getActiveSubscription(userId);
+    const period = require('../src/services/subscriptionService').resolvePeriodWindow(sub);
+    for (const id of seedSearches) {
+      await pool.query(
+        `INSERT INTO search_quota_holds (user_id,search_id,quota_type,period_start,period_end,requested_limit,units,status,idempotency_key,committed_at)
+         VALUES ($1,$2,'pro',$3,$4,100,1,'committed',$5,NOW())`,
+        [userId, id, period.periodStart, period.periodEnd, `seed-last-pro-${id}`]
+      );
+    }
+    const searchId = await makeSearch(userId);
+    const result = await reserve(userId, searchId, 100);
+    assert.equal(result.ok, true);
+    assert.equal(result.quotaType, 'pro');
+    const pro = await quota.getQuotaUsage(userId, 'pro', period.periodStart);
+    const free = await quota.getQuotaUsage(userId, 'free');
+    assert.equal(pro.used, 29);
+    assert.equal(pro.reserved, 1);
+    assert.equal(free.used, 0);
+    assert.equal(free.reserved, 0);
+  });
+
+  it('rejects when active Pro is fully depleted even though Free units remain', async () => {
+    const userId = await makeUser({ pro: true });
+    const seedSearches = await Promise.all(Array.from({ length: 15 }, () => makeSearch(userId)));
+    const sub = await require('../src/services/subscriptionService').getActiveSubscription(userId);
+    const period = require('../src/services/subscriptionService').resolvePeriodWindow(sub);
+    for (const id of seedSearches) {
+      await pool.query(
+        `INSERT INTO search_quota_holds (user_id,search_id,quota_type,period_start,period_end,requested_limit,units,status,idempotency_key,committed_at)
+         VALUES ($1,$2,'pro',$3,$4,500,2,'committed',$5,NOW())`,
+        [userId, id, period.periodStart, period.periodEnd, `seed-empty-pro-${id}`]
+      );
+    }
+    const searchId = await makeSearch(userId);
+    const result = await reserve(userId, searchId, 100);
+    assert.equal(result.ok, false);
+    assert.equal(result.reason, 'QUOTA_EXHAUSTED');
+    const free = await quota.getQuotaUsage(userId, 'free');
+    assert.equal(free.used, 0);
+    assert.equal(free.reserved, 0);
+  });
+
+  it('uses Free after Pro expires and keeps renewal-cycle usage isolated', async () => {
+    const userId = await makeUser({ pro: true, proExpired: true });
+    await pool.query(`UPDATE subscriptions SET status='expired' WHERE user_id=$1`, [userId]);
+    const searchId = await makeSearch(userId);
+    const result = await reserve(userId, searchId, 300);
+    assert.equal(result.ok, true);
+    assert.equal(result.quotaType, 'free');
+    assert.equal((await quota.getQuotaUsage(userId, 'free')).reserved, 1);
   });
 });

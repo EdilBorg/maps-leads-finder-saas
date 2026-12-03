@@ -94,6 +94,24 @@ async function reserveSearchQuota(client, { userId, searchId, requestedLimit }) 
     return { ok: true, replayed: true, hold: row, quotaType: row.quota_type, units };
   }
 
+  const sub = await subscriptionService.getActiveSubscriptionForUpdate(userId, client);
+  const isPro = sub && String(sub.planName || '').trim().toLowerCase() === 'pro';
+  if (isPro) {
+    const period = subscriptionService.resolvePeriodWindow(sub, new Date());
+    if (!period) return { ok: false, reason: 'SUBSCRIPTION_EXPIRED', message: 'A sua subscrição expirou.' };
+    const planLimit = Number(sub.maxSearchesPerMonth) > 0 ? Number(sub.maxSearchesPerMonth) : PRO_SEARCH_UNITS;
+    const usage = await getConsumption(client, { userId, quotaType: 'pro', periodStart: period.periodStart });
+    if (planLimit - usage.used - usage.reserved < units) {
+      return { ok: false, reason: 'QUOTA_EXHAUSTED', message: 'A quota de pesquisas deste ciclo foi esgotada.',
+        quotaType: 'pro', units, planLimit, used: usage.used, reserved: usage.reserved,
+        remaining: Math.max(0, planLimit - usage.used - usage.reserved), period };
+    }
+    const hold = await insertHold(client, { userId, searchId, requestedLimit, units, quotaType: 'pro', period });
+    return { ok: true, quotaType: 'pro', mode: 'paid', units, limit: requestedLimit,
+      planLimit, used: usage.used, reserved: usage.reserved,
+      remaining: planLimit - usage.used - usage.reserved - units, period, subscription: sub, hold };
+  }
+
   const { rows: userRows } = await client.query(
     `SELECT free_search_granted_at FROM users WHERE id = $1`, [userId]
   );
@@ -101,50 +119,20 @@ async function reserveSearchQuota(client, { userId, searchId, requestedLimit }) 
     const usage = await getConsumption(client, { userId, quotaType: 'free' });
     if (FREE_SEARCH_UNITS - usage.used - usage.reserved >= units) {
       const hold = await insertHold(client, { userId, searchId, requestedLimit, units, quotaType: 'free' });
-      return {
-        ok: true, quotaType: 'free', mode: 'trial', units,
+      return { ok: true, quotaType: 'free', mode: 'trial', units,
         limit: requestedLimit, planLimit: FREE_SEARCH_UNITS,
-        used: usage.used, reserved: usage.reserved, remaining: FREE_SEARCH_UNITS - usage.used - usage.reserved - units,
-        hold,
-      };
+        used: usage.used, reserved: usage.reserved,
+        remaining: FREE_SEARCH_UNITS - usage.used - usage.reserved - units, hold };
     }
   }
 
-  const sub = await subscriptionService.getActiveSubscription(userId, client);
   if (!sub) {
     return {
       ok: false, reason: 'QUOTA_EXHAUSTED',
       message: 'As pesquisas gratuitas disponíveis foram utilizadas. É necessária uma subscrição Pro.',
     };
   }
-  if (String(sub.planName || '').trim().toLowerCase() !== 'pro') {
-    return { ok: false, reason: 'UNSUPPORTED_PLAN', message: 'Plano sem quota comercial de pesquisas configurada.' };
-  }
-  const period = subscriptionService.resolvePeriodWindow(sub, new Date());
-  if (!period) {
-    return { ok: false, reason: 'SUBSCRIPTION_EXPIRED', message: 'A sua subscrição expirou.' };
-  }
-  const planLimit = Number(sub.maxSearchesPerMonth) > 0
-    ? Number(sub.maxSearchesPerMonth)
-    : PRO_SEARCH_UNITS;
-  const usage = await getConsumption(client, { userId, quotaType: 'pro', periodStart: period.periodStart });
-  if (planLimit - usage.used - usage.reserved < units) {
-    return {
-      ok: false, reason: 'QUOTA_EXHAUSTED',
-      message: 'A quota de pesquisas deste ciclo foi esgotada.',
-      quotaType: 'pro', units, planLimit, used: usage.used, reserved: usage.reserved,
-      remaining: Math.max(0, planLimit - usage.used - usage.reserved), period,
-    };
-  }
-  const hold = await insertHold(client, {
-    userId, searchId, requestedLimit, units, quotaType: 'pro', period,
-  });
-  return {
-    ok: true, quotaType: 'pro', mode: 'paid', units, limit: requestedLimit,
-    planLimit, used: usage.used, reserved: usage.reserved,
-    remaining: planLimit - usage.used - usage.reserved - units,
-    period, subscription: sub, hold,
-  };
+  return { ok: false, reason: 'UNSUPPORTED_PLAN', message: 'Plano sem quota comercial de pesquisas configurada.' };
 }
 
 async function renewSearchQuotaHold(client, userId, holdId) {

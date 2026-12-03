@@ -420,6 +420,34 @@ async function runSearchJob(ctx) {
           // Providers call this once immediately before sending, then (for
           // asynchronous providers) again after receiving a remote task id.
           if (info && info.beforeSend) return;
+          if (code === 'tomtom' && info && info.requestSent) {
+            const isTrial = ctx.quotaMode === 'trial' || !reservation || !reservation.reserve;
+            const tomtomReservation = isTrial
+              ? {
+                  periodStart: ctx.globalTomTomReserve && ctx.globalTomTomReserve.periodStart
+                    || new Date().toISOString(),
+                  reservedResults: 0,
+                  reservedCostMicroUsd: 0,
+                  reservedApiCalls: 0,
+                  global: ctx.globalTomTomReserve || null,
+                }
+              : reservation.reserve;
+            try {
+              await quotaService.markPendingRemote(ctx.userId, ctx.searchId, 'tomtom', tomtomReservation, {
+                requestSent: true,
+                pendingRemote: true,
+                unknownRemote: true,
+                allowMissingId: true,
+                deferredIntervention: true,
+                reason: 'tomtom_discover_request_started',
+              });
+            } catch (e) {
+              const err = new Error('Failed to persist TomTom Discover state after request start: ' + (e && e.message));
+              err.code = 'REMOTE_PERSIST_FAILED';
+              throw err;
+            }
+            return;
+          }
           if (!reservation || !reservation.reserve) {
             // Trial path: still track remote id for operational recovery without paid reservation
             if (ctx.quotaMode === 'trial' && (code === 'apify' || code === 'brightdata' || code === 'dataforseo')) {
@@ -469,8 +497,8 @@ async function runSearchJob(ctx) {
               err.code = 'REMOTE_PERSIST_FAILED';
               throw err;
             }
-            // Bright Data: no remote abort — keep reservation protected by pending row failure signal
-            const err = new Error('Failed to persist Bright Data snapshot id: ' + (e && e.message));
+            // Bright Data has no remote abort; keep its reservation protected.
+            const err = new Error('Failed to persist ' + code + ' remote state: ' + (e && e.message));
             err.code = 'REMOTE_PERSIST_FAILED';
             throw err;
           }

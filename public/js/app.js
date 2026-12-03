@@ -428,6 +428,7 @@
     try {
       const token = await ensureCsrf();
       await api('/api/searches/' + searchId + '/cancel', { method: 'POST', headers: { 'X-CSRF-Token': token }, body: {} });
+      loadPlansQuotaView();
     } catch (_) {}
   }
 
@@ -871,7 +872,9 @@
         activeSearchId = null;
         return;
       }
+      loadPlansQuotaView(); // reservation is now visible if the customer opens Plans while the search runs
       await pollSearchUntilDone(searchId);
+      loadPlansQuotaView(); // refresh after commit/release/reconciliation outcome
     } catch (_) {
       setStatus('Erro de rede ao iniciar a pesquisa.', true);
       setSearchProgress(false);
@@ -3348,6 +3351,12 @@
       html += '<div class="muted" style="font-size:.85rem">' + esc(searchesRemaining) + ' pesquisas restantes · ' + esc(searchPct) + '% utilizado</div>';
       if (!active && !trial.granted) {
         html += '<div class="muted" style="font-size:.8rem;margin-top:.35rem">Esta conta foi criada antes da oferta Free e não recebeu as 5 pesquisas.</div>';
+      }
+      if (active && trial.granted && Number(trial.searchesRemaining) > 0) {
+        html += '<div class="muted" style="font-size:.8rem;margin-top:.35rem">As ' + esc(trial.searchesRemaining) + ' pesquisas Free restantes ficam preservadas enquanto o Pro estiver activo.</div>';
+      }
+      if (active && searchesRemaining === 0 && trial.granted && Number(trial.searchesRemaining) > 0) {
+        html += '<div class="muted" style="font-size:.8rem;margin-top:.2rem">O saldo Free fica disponível quando a subscrição Pro deixar de estar activa.</div>';
       }
       if (startsAt || endsAt) {
         html += '<div class="muted" style="font-size:.8rem;margin-top:.35rem">Ciclo: ' + esc(fmtDate(startsAt)) + ' → ' + esc(fmtDate(endsAt)) + '</div>';

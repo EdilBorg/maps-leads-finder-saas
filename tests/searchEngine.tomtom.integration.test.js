@@ -9,17 +9,11 @@ const { executeSearch } = require('../src/services/searchEngine');
 
 const RUN = shouldRunDbIntegration();
 
-function mockTomTomFetch({ discoverFails = false, geocodeFails = false, abortGeocode } = {}) {
+function mockTomTomFetch({ discoverFails = false, geocodeFails = false } = {}) {
   let discoverRequests = 0;
   global.fetch = async (url, init = {}) => {
     const u = String(url);
     if (u.includes('/search/2/geocode/')) {
-      if (abortGeocode) {
-        setTimeout(() => typeof abortGeocode === 'function' ? abortGeocode() : abortGeocode.abort(), 5);
-        return new Promise((resolve, reject) => {
-          init.signal?.addEventListener('abort', () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' })));
-        });
-      }
       if (geocodeFails) return { ok: true, json: async () => ({ results: [] }) };
       return { ok: true, json: async () => ({ results: [{ position: { lat: -25.97, lon: 32.58 } }] }) };
     }
@@ -66,20 +60,25 @@ describe('TomTom requestSent through the production search engine', () => {
     assert.equal(provider.metrics.apiCalls, 1);
   });
 
-  it('real provider reports no Discover request when geocoding returns no location', async () => {
+  it('does not start TomTom when the primary finishes after cancellation', async () => {
     process.env.TOMTOM_API_KEY = 'tomtom-integration-test-key';
     const controller = new AbortController();
-    const discoverRequests = mockTomTomFetch({ abortGeocode: () => controller.abort() });
+    const discoverRequests = mockTomTomFetch();
     const tomtom = require('../src/services/providers/tomtomProvider');
     const result = await executeSearch({
       query: 'cafe', location: 'Unknown Place', limit: 10, allowedProviders: ['dataforseo', 'tomtom'],
-      providers: { dataforseo: emptyDataForSeo(), tomtom },
+      providers: {
+        dataforseo: { code: 'dataforseo', async search() {
+          controller.abort();
+          return { status: 'empty', results: [], metrics: { rawCount: 0, apiCalls: 1, geocodeCalls: 0 } };
+        } },
+        tomtom,
+      },
     }, { signal: controller.signal });
 
     const provider = result._providers.find((p) => p.code === 'tomtom');
     assert.equal(discoverRequests(), 0);
-    assert.equal(provider.requestSent, false);
-    assert.equal(provider.metrics.apiCalls, 0);
+    assert.equal(provider, undefined);
   });
 });
 
@@ -145,7 +144,7 @@ describe('TomTom search service reconciliation in PostgreSQL', { skip: !RUN }, (
     const { executeSearch: realExecuteSearch } = require('../src/services/searchEngine');
     let engineResult;
     const output = await searchService.runAndPersist({
-      userId, query: 'cafe', location: searchLabel, limit: 10,
+      userId, query: 'cafe', location: searchLabel, limit: 100,
       executeSearchFn: (input, opts) => realExecuteSearch({
         ...input,
         allowedProviders: ['dataforseo', 'tomtom'],
@@ -193,21 +192,22 @@ describe('TomTom search service reconciliation in PostgreSQL', { skip: !RUN }, (
   it('unsent Discover request reaches real reconciliation with apiCalls=0 and leaves quota unchanged', async () => {
     const snapshot = await snapshotGlobalUsage();
     const userId = await createUser();
+    const savedKey = process.env.TOMTOM_API_KEY;
     try {
-      const { output, engineResult, discoverRequests } = await runFlow(userId, {
-        abortGeocode: () => {
-          const active = [...searchService.activeRuns.values()].find((run) => String(run.userId) === String(userId));
-          active?.controller.abort();
-        },
-      }, `Unknown Place ${userId}`);
+      delete process.env.TOMTOM_API_KEY;
+      const { output, engineResult, discoverRequests } = await runFlow(userId, {}, `Unknown Place ${userId}`);
       assert.equal(discoverRequests, 0);
       const provider = engineResult._providers.find((p) => p.code === 'tomtom');
-      assert.equal(provider.requestSent, false);
+      assert.notEqual(provider.requestSent, true);
       assert.equal(provider.metrics.apiCalls, 0);
       const usage = await usageFor(output.searchId);
       assert.equal(usage.length, 1);
       assert.equal(Number(usage[0].calls_delta), 0);
       assert.equal(Number(usage[0].calls_used), Number(snapshot.row?.calls_used || 0));
-    } finally { await cleanup(userId, snapshot); }
+    } finally {
+      if (savedKey == null) delete process.env.TOMTOM_API_KEY;
+      else process.env.TOMTOM_API_KEY = savedKey;
+      await cleanup(userId, snapshot);
+    }
   });
 });

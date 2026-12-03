@@ -416,14 +416,14 @@ async function search(criteria, signalOrOpts) {
     }
 
     const data = await withTimeout(
-      (sig) => {
+      async (sig) => {
         if (sig && sig.aborted) {
           const cancelled = new Error('TomTom search cancelled before Discover request');
           cancelled.code = 'CANCELLED';
           throw cancelled;
         }
         requestSent = true;
-        return fetch(DISCOVER_URL, {
+        const request = fetch(DISCOVER_URL, {
           method: 'POST',
           headers: {
             'TomTom-Api-Key': key,
@@ -445,6 +445,19 @@ async function search(criteria, signalOrOpts) {
           }
           return res.json();
         });
+        if (onRemoteStarted) {
+          try {
+            await onRemoteStarted({ providerCode: CODE, requestSent: true });
+          } catch (persistErr) {
+            request.catch(() => {});
+            const err = new Error('TomTom request started but pending state could not be persisted');
+            err.code = 'REMOTE_PERSIST_FAILED';
+            err.cause = persistErr;
+            err.requestSent = true;
+            throw err;
+          }
+        }
+        return request;
       },
       Math.max(DEFAULT_TIMEOUT_MS, 30000),
       signal || CODE
@@ -484,7 +497,17 @@ async function search(criteria, signalOrOpts) {
     }
     if (err && err.code === 'PROVIDER_TIMEOUT') {
       const out = errorResult('TIMEOUT', err.message || 'TomTom timeout', { errorStage: 'search' });
-      out.requestSent = requestSent || true;
+      out.requestSent = requestSent;
+      out.pendingRemote = requestSent;
+      out.metrics = {
+        rawCount: 0, apiCalls: requestSent ? 1 : 0, geocodeCalls,
+        requestSent, pendingRemote: requestSent,
+      };
+      return out;
+    }
+    if (err && err.code === 'REMOTE_PERSIST_FAILED') {
+      const out = errorResult('REMOTE_PERSIST_FAILED', err.message || 'Failed to persist TomTom request state', { errorStage: 'persist' });
+      out.requestSent = true;
       out.pendingRemote = true;
       out.metrics = { rawCount: 0, apiCalls: 1, geocodeCalls, requestSent: true, pendingRemote: true };
       return out;

@@ -37,9 +37,22 @@ async function acquireBatch() {
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
+    // TomTom Discover has no task identifier or status endpoint. Once a
+    // request has remained pending beyond its bounded synchronous timeout,
+    // park it for an operator; never send it through remote polling/release.
+    await client.query(
+      `UPDATE pending_remote_executions SET status = 'intervention',
+         next_attempt_at = clock_timestamp() + INTERVAL '100 years',
+         last_error = COALESCE(last_error, 'tomtom_outcome_uncertain: manual evidence required'),
+         metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object('intervention', TRUE, 'intervention_reason', 'tomtom_outcome_uncertain'),
+         updated_at = clock_timestamp()
+       WHERE provider_code = 'tomtom' AND external_run_id IS NULL AND status = 'pending'
+         AND created_at < clock_timestamp() - INTERVAL '2 minutes'`
+    );
     const { rows } = await client.query(
       `SELECT id FROM pending_remote_executions
        WHERE status IN ('pending', 'reconciling')
+         AND provider_code <> 'tomtom'
          AND next_attempt_at <= NOW()
          AND attempts < $1
          AND (lease_expires_at IS NULL OR lease_expires_at < clock_timestamp())
@@ -112,7 +125,21 @@ async function scheduleRetry(row, errorMessage) {
   // Reservation stays held; workers never reclaim intervention rows.
   const terminal = attempts >= MAX_ATTEMPTS;
   const status = terminal ? 'intervention' : 'pending';
-  const updated = await getPool().query(
+  const client = await getPool().connect();
+  try {
+    await client.query('BEGIN');
+    const locked = await client.query(
+      `SELECT lease_expires_at FROM pending_remote_executions
+       WHERE id = $1 AND lease_owner = $2 AND status = 'reconciling'
+       FOR UPDATE`, [row.id, workerId]
+    );
+    // Re-check the lease after acquiring the row lock. A concurrent update
+    // can block this worker beyond lease expiry before UPDATE's predicate runs.
+    if (!locked.rows[0] || new Date(locked.rows[0].lease_expires_at).getTime() <= Date.now()) {
+      await client.query('ROLLBACK');
+      return false;
+    }
+    const updated = await client.query(
     `UPDATE pending_remote_executions SET
        status = $2,
        attempts = $3,
@@ -142,6 +169,7 @@ async function scheduleRetry(row, errorMessage) {
   );
 
   if (!updated.rows.length) {
+    await client.query('ROLLBACK');
     return false;
   }
   if (terminal) {
@@ -152,6 +180,12 @@ async function scheduleRetry(row, errorMessage) {
       message: errorMessage,
     });
   }
+  await client.query('COMMIT');
+  return true;
+  } catch (err) {
+    try { await client.query('ROLLBACK'); } catch (_) {}
+    throw err;
+  } finally { client.release(); }
 }
 
 async function resolveSuccess(row, actual) {

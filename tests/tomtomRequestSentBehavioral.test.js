@@ -127,12 +127,7 @@ describe('TomTom requestSent behavioral', () => {
     assert.ok(result.metrics.apiCalls >= 1);
   });
 
-  it('timeout during fetch: conservative default requestSent=true', async () => {
-    // Use a very short timeout by setting env var
-    const originalTimeout = process.env.DEFAULT_TIMEOUT_MS;
-    // The provider uses DEFAULT_TIMEOUT_MS from baseProvider which is 25000ms
-    // We'll just verify the code path exists via filesystem check instead
-    
+  it('timeout classification follows whether fetch was invoked', async () => {
     const fs = require('fs');
     const content = fs.readFileSync(
       require.resolve('../src/services/providers/tomtomProvider.js'),
@@ -140,8 +135,8 @@ describe('TomTom requestSent behavioral', () => {
     );
     
     assert.ok(
-      content.includes("out.requestSent = requestSent || true;"),
-      'TIMEOUT handler must default requestSent to true for conservative counting'
+      content.includes('out.requestSent = requestSent;') && content.includes('out.pendingRemote = requestSent;'),
+      'TIMEOUT must be pending only after the fetch invocation boundary'
     );
   });
 
@@ -203,8 +198,8 @@ describe('TomTom requestSent behavioral', () => {
     );
     
     assert.ok(
-      content.includes("out.requestSent = requestSent || true;"),
-      'TIMEOUT must default to true conservatively'
+      content.includes('out.requestSent = requestSent;'),
+      'TIMEOUT must preserve explicit fetch invocation state'
     );
     
     assert.ok(

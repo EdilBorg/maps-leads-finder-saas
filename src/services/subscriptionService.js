@@ -25,8 +25,22 @@ async function getActiveSubscription(userId, client) {
     `SELECT s.*, p.name AS plan_name, p.max_searches_per_month, p.max_results_per_search, p.max_results_per_month, p.price_cents, p.currency, p.features
      FROM subscriptions s JOIN plans p ON p.id = s.plan_id
      WHERE s.user_id = $1 AND s.status = 'active'
-       AND (s.ends_at IS NULL OR s.ends_at > NOW())
+       AND s.starts_at <= NOW() AND (s.ends_at IS NULL OR s.ends_at > NOW())
      ORDER BY s.starts_at DESC NULLS LAST, s.created_at DESC LIMIT 1`,
+    [userId]
+  );
+  return rows[0] ? mapSubscription(rows[0]) : null;
+}
+
+async function getActiveSubscriptionForUpdate(userId, client) {
+  const db = client || getPool();
+  const { rows } = await db.query(
+    `SELECT s.*, p.name AS plan_name, p.max_searches_per_month, p.max_results_per_search, p.max_results_per_month, p.price_cents, p.currency, p.features
+     FROM subscriptions s JOIN plans p ON p.id = s.plan_id
+     WHERE s.user_id = $1 AND s.status = 'active'
+       AND s.starts_at <= NOW() AND (s.ends_at IS NULL OR s.ends_at > NOW())
+     ORDER BY s.starts_at DESC NULLS LAST, s.created_at DESC LIMIT 1
+     FOR UPDATE OF s`,
     [userId]
   );
   return rows[0] ? mapSubscription(rows[0]) : null;
@@ -134,13 +148,24 @@ async function activateSubscription({ userId, planId, source = 'gateway', extern
 }
 
 async function cancelSubscription(subscriptionId, userId, { client } = {}) {
-  const db = client || getPool();
-  const { rows } = await db.query(
-    `UPDATE subscriptions SET status = 'cancelled', updated_at = NOW()
-     WHERE id = $1 AND user_id = $2 AND status = 'active' RETURNING *`,
-    [subscriptionId, userId]
-  );
-  return rows[0] ? mapSubscription(rows[0]) : null;
+  const own = !client;
+  const db = client || await getPool().connect();
+  try {
+    if (own) await db.query('BEGIN');
+    await db.query(`SELECT id FROM users WHERE id = $1 FOR UPDATE`, [userId]);
+    const { rows } = await db.query(
+      `UPDATE subscriptions SET status = 'cancelled', updated_at = NOW()
+       WHERE id = $1 AND user_id = $2 AND status = 'active' RETURNING *`,
+      [subscriptionId, userId]
+    );
+    if (own) await db.query('COMMIT');
+    return rows[0] ? mapSubscription(rows[0]) : null;
+  } catch (err) {
+    if (own) { try { await db.query('ROLLBACK'); } catch (_) {} }
+    throw err;
+  } finally {
+    if (own && typeof db.release === 'function') db.release();
+  }
 }
 
 async function listSubscriptionsForUser(userId) {
@@ -171,6 +196,6 @@ function mapSubscription(row) {
 }
 
 module.exports = {
-  PERIOD_DAYS_DEFAULT, getPeriodDays, getActiveSubscription, resolvePeriodWindow,
+  PERIOD_DAYS_DEFAULT, getPeriodDays, getActiveSubscription, getActiveSubscriptionForUpdate, resolvePeriodWindow,
   activateSubscription, cancelSubscription, listSubscriptionsForUser, mapSubscription,
 };

@@ -4,10 +4,37 @@ const { requireCsrf } = require('../middleware/csrf');
 const planService = require('../services/planService');
 const subscriptionService = require('../services/subscriptionService');
 const providerUsageService = require('../services/providerUsageService');
+const tomtomInterventionService = require('../services/tomtomInterventionService');
 const { getPool } = require('../db/pool');
+const { isUuid } = require('../db/tenantLocks');
 
 const router = express.Router();
 router.use(requireAuth, requireAdmin);
+
+router.get('/tomtom/interventions', async (req, res, next) => {
+  try {
+    res.json({ ok: true, interventions: await tomtomInterventionService.listPendingTomTomInterventions({ limit: req.query.limit }) });
+  } catch (err) { next(err); }
+});
+
+router.post('/tomtom/interventions/:id/resolve', requireCsrf, async (req, res, next) => {
+  try {
+    if (!isUuid(req.params.id)) return res.status(400).json({ ok: false, error: 'Intervenção inválida.' });
+    const result = await tomtomInterventionService.resolveTomTomIntervention({
+      id: req.params.id,
+      actorUserId: req.session.userId,
+      input: req.body || {},
+    });
+    res.json(result);
+  } catch (err) {
+    if (err.code && err.code.startsWith('INTERVENTION_')) {
+      const status = err.code === 'INTERVENTION_NOT_FOUND' ? 404
+        : err.code === 'INTERVENTION_INVALID_STATE' || err.code === 'INTERVENTION_ALREADY_RESOLVED' ? 409 : 400;
+      return res.status(status).json({ ok: false, error: err.message, code: err.code });
+    }
+    next(err);
+  }
+});
 
 router.get('/plans', async (req, res, next) => {
   try {
