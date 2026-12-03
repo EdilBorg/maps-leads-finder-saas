@@ -13,7 +13,7 @@ const planService = require('./planService');
 const subscriptionService = require('./subscriptionService');
 const leadQuotaService = require('./leadQuotaService');
 const providerUsageService = require('./providerUsageService');
-const { acquireFreeSearchHold } = require('./freeSearchHold');
+const { acquireFreeSearchHold, releaseFreeSearchHold } = require('./freeSearchHold');
 const { PROVIDER_MAX } = require('./searchEngine');
 
 const TRIAL_MAX_LEADS = 200;
@@ -65,6 +65,7 @@ async function authorizeAndReserve(client, {
   if (hold.allowed) {
     const global = await reserveTrialGlobalTomTom(userId, searchId, providerCodes, client);
     if (global && global.denied) {
+      await releaseFreeSearchHold(client, userId, hold.holdToken);
       return {
         mode: 'denied',
         reason: 'GLOBAL_TOMTOM_LIMIT',
@@ -345,13 +346,13 @@ async function commitProviderMetrics(userId, searchId, providerCode, reservation
     const client = await getPool().connect();
     try {
       await client.query('BEGIN');
-      result = await providerUsageService.commit({ ...commitArgs, client });
       await providerUsageService.commitGlobalTomTomCalls(
         reservation.global.periodStart,
         reservation.global.reservedCalls || 0,
         calls,
         { idempotencyKey: `gcommit:${userId}:${searchId}:tomtom`, searchId, userId, client }
       );
+      result = await providerUsageService.commit({ ...commitArgs, client });
       await client.query('COMMIT');
     } catch (err) {
       try { await client.query('ROLLBACK'); } catch (_) {}
@@ -842,17 +843,6 @@ async function releaseAllReservations(userId, searchId, providers, {
         const client = await getPool().connect();
         try {
           await client.query('BEGIN');
-          await providerUsageService.release({
-            userId,
-            providerCode: p.code,
-            periodStart: p.reserve.periodStart,
-            reservedResults: p.reserve.reservedResults || 0,
-            reservedCostMicroUsd: p.reserve.reservedCostMicroUsd || 0,
-            reservedApiCalls: p.reserve.reservedApiCalls || 0,
-            searchId,
-            idempotencyKey: `release:${userId}:${searchId}:${p.code}`,
-            client,
-          });
           if (p.reserve.global && p.reserve.global.periodStart && !p.reserve.global.geo) {
             await providerUsageService.releaseGlobalTomTomCalls(
               p.reserve.global.periodStart,
@@ -865,6 +855,17 @@ async function releaseAllReservations(userId, searchId, providers, {
               }
             );
           }
+          await providerUsageService.release({
+            userId,
+            providerCode: p.code,
+            periodStart: p.reserve.periodStart,
+            reservedResults: p.reserve.reservedResults || 0,
+            reservedCostMicroUsd: p.reserve.reservedCostMicroUsd || 0,
+            reservedApiCalls: p.reserve.reservedApiCalls || 0,
+            searchId,
+            idempotencyKey: `release:${userId}:${searchId}:${p.code}`,
+            client,
+          });
           await client.query('COMMIT');
           results.push({ providerCode: p.code, action: 'released' });
         } catch (err) {
