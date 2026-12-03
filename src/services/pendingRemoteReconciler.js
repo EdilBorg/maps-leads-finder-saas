@@ -175,12 +175,15 @@ async function resolveSuccess(row, actual) {
     // DataForSEO can finish after runSearchJob has returned a timeout. Persist
     // the recovered leads and reconcile commercial quota in this transaction,
     // before the pending execution is marked resolved.
-    if (row.provider_code === 'dataforseo' && Array.isArray(actual.leads)) {
+    if (row.provider_code === 'dataforseo') {
+      if (!Array.isArray(actual.leads)) {
+        throw new Error('DataForSEO recovery returned no lead array; refusing to resolve without persistence');
+      }
       const searchEngine = require('./searchEngine');
       const leadQuotaService = require('./leadQuotaService');
       const { bulkInsertSearchResults } = require('./bulkInsertSearchResults');
       const searchResult = await client.query(
-        `SELECT status, filters FROM searches WHERE id = $1 AND user_id = $2 FOR UPDATE`,
+        `SELECT status, filters, total_after_filters FROM searches WHERE id = $1 AND user_id = $2 FOR UPDATE`,
         [row.search_id, row.user_id]
       );
       if (!searchResult.rows[0]) throw new Error('search not found for recovered DataForSEO task');
@@ -188,58 +191,116 @@ async function resolveSuccess(row, actual) {
       if (search.status === 'cancelled') throw new Error('search cancelled; recovered results not delivered');
 
       const recovered = actual.leads.map(searchEngine.normalizeLead).filter(Boolean);
-      const filteredRecovered = searchEngine.applyFilters(recovered, search.filters || {});
       const existing = await client.query(
-        `SELECT name, address, phone, email, website, rating, reviews_count,
+        `SELECT id, name, address, phone, email, website, rating, reviews_count,
                 category, lat, lng, source_provider, external_id, raw_payload
          FROM search_results WHERE search_id = $1 ORDER BY created_at ASC, id ASC`,
         [row.search_id]
       );
+      // Translate database snake_case fields explicitly. Existing rows go first
+      // so the engine's merge logic keeps their values when recovered data is
+      // incomplete. raw_payload remains available as the lead's raw source data.
       const persisted = existing.rows.map((r) => searchEngine.normalizeLead({
-        ...r, reviewsCount: r.reviews_count, externalId: r.external_id,
-        raw: r.raw_payload || {},
+        name: r.name,
+        address: r.address,
+        phone: r.phone,
+        email: r.email,
+        website: r.website,
+        rating: r.rating,
+        reviewsCount: r.reviews_count,
+        category: r.category,
+        lat: r.lat,
+        lng: r.lng,
+        photoUrl: r.raw_payload && r.raw_payload.photoUrl,
+        googleMapsUrl: r.raw_payload && r.raw_payload.googleMapsUrl,
+        sourceProvider: r.source_provider,
+        externalId: r.external_id,
+        sources: r.raw_payload && r.raw_payload.sources,
+        raw: { ...(r.raw_payload || {}), __reconcileResultId: r.id },
       })).filter(Boolean);
-      // Existing rows come first so mergeLeads retains their stored values.
-      // Keep their raw row count separately: legacy duplicates must not be
-      // silently removed or alter historical delivery totals.
-      let dedupedBase = searchEngine.deduplicate(persisted);
-      const candidates = [];
-      for (const lead of filteredRecovered) {
-        const next = searchEngine.deduplicate([...dedupedBase, lead]);
-        if (next.length > dedupedBase.length) candidates.push(lead);
-        dedupedBase = next;
+      const dedupedExisting = searchEngine.deduplicate(persisted);
+      const combined = searchEngine.deduplicate([...persisted, ...recovered]);
+      const newLeads = new Set(combined.slice(dedupedExisting.length));
+      // Match executeSearch: normalize, deduplicate, then filter.
+      const filteredCombined = searchEngine.applyFilters(combined, search.filters || {});
+      for (const lead of filteredCombined) {
+        const existingId = lead.raw && lead.raw.__reconcileResultId;
+        if (!existingId) continue;
+        const mergedRaw = { ...(lead.raw || {}) };
+        delete mergedRaw.__reconcileResultId;
+        await client.query(
+          `UPDATE search_results SET
+             name = COALESCE(name, $2), address = COALESCE(address, $3),
+             phone = COALESCE(phone, $4), email = COALESCE(email, $5),
+             website = COALESCE(website, $6), rating = COALESCE(rating, $7),
+             reviews_count = COALESCE(reviews_count, $8), category = COALESCE(category, $9),
+             lat = COALESCE(lat, $10), lng = COALESCE(lng, $11),
+             raw_payload = $12::jsonb || raw_payload,
+             source_provider = COALESCE(source_provider, $13),
+             external_id = COALESCE(external_id, $14)
+           WHERE id = $1 AND search_id = $15`,
+          [existingId, lead.name, lead.address, lead.phone, lead.email, lead.website,
+            lead.rating, lead.reviewsCount, lead.category, lead.lat, lead.lng,
+            JSON.stringify(mergedRaw), lead.sourceProvider, lead.externalId, row.search_id]
+        );
       }
+      const candidates = filteredCombined.filter((lead) => newLeads.has(lead));
       const hold = await client.query(
-        `SELECT reserved_count, status FROM lead_quota_holds WHERE search_id = $1 AND user_id = $2 FOR UPDATE`,
+        `SELECT reserved_count, committed_count, status FROM lead_quota_holds WHERE search_id = $1 AND user_id = $2 FOR UPDATE`,
         [row.search_id, row.user_id]
       );
       const paidSearch = search.filters && search.filters.quotaMode !== 'trial';
       if (paidSearch && (!hold.rows[0] || !['held', 'committed'].includes(hold.rows[0].status))) {
-        if (filteredRecovered.length) {
+        if (candidates.length) {
           const err = new Error('Paid search has no valid commercial lead quota hold');
           err.code = 'LEAD_QUOTA_MISSING_HOLD';
           throw err;
         }
       }
       if (hold.rows[0] && hold.rows[0].status === 'committed') {
+        // A committed search can only replay its prior delivered count. It may
+        // not acquire additional results after commercial consumption closed.
+        if (existing.rows.length < Number(hold.rows[0].committed_count)) {
+          const err = new Error('Persisted search results are below the previously committed commercial delivery');
+          err.code = 'LEAD_QUOTA_IDEMPOTENCY_MISMATCH';
+          throw err;
+        }
         candidates.splice(0);
       } else if (hold.rows[0] && hold.rows[0].status === 'held') {
-        const capacity = Math.max(0, Number(hold.rows[0].reserved_count) - existing.rows.length);
+        if (existing.rows.length > Number(hold.rows[0].reserved_count)) {
+          const err = new Error('Persisted search results already exceed the commercial lead reservation');
+          err.code = 'LEAD_QUOTA_OVER_DELIVERY';
+          throw err;
+        }
+        const capacity = Number(hold.rows[0].reserved_count) - existing.rows.length;
         candidates.splice(capacity);
+      }
+      const searchLimit = Number(search.filters && search.filters.limit);
+      if (Number.isFinite(searchLimit) && searchLimit >= 0) {
+        candidates.splice(Math.max(0, searchLimit - existing.rows.length));
       }
       const inserted = await bulkInsertSearchResults(client, { searchId: row.search_id, userId: row.user_id }, candidates);
       const delivered = existing.rows.length + inserted;
       if (hold.rows[0] && hold.rows[0].status === 'held') {
         await leadQuotaService.commitLeadQuota(client, { userId: row.user_id, searchId: row.search_id, deliveredCount: delivered });
+      } else if (hold.rows[0] && hold.rows[0].status === 'committed') {
+        await leadQuotaService.commitLeadQuota(client, {
+          userId: row.user_id,
+          searchId: row.search_id,
+          deliveredCount: hold.rows[0].committed_count,
+        });
       }
+      const totalAfterFilters = hold.rows[0] && hold.rows[0].status === 'committed'
+        ? search.total_after_filters
+        : delivered;
       await client.query(
-        `UPDATE searches SET status = 'completed', total_after_filters = $2,
-           total_raw = GREATEST(COALESCE(total_raw, 0), $3),
-           total_normalized = GREATEST(COALESCE(total_normalized, 0), $3),
-           total_after_dedup = GREATEST(COALESCE(total_after_dedup, 0), $2),
-           completed_at = NOW(), error_summary = NULL
-         WHERE id = $1 AND user_id = $4 AND status IN ('running', 'failed', 'partial')`,
-        [row.search_id, delivered, recovered.length, row.user_id]
+        `UPDATE searches SET
+           status = CASE WHEN status IN ('running', 'failed', 'partial') THEN 'completed' ELSE status END,
+           total_after_filters = $2,
+           completed_at = CASE WHEN status IN ('running', 'failed', 'partial') THEN NOW() ELSE completed_at END,
+           error_summary = CASE WHEN status IN ('running', 'failed', 'partial') THEN NULL ELSE error_summary END
+         WHERE id = $1 AND user_id = $3 AND status <> 'cancelled'`,
+        [row.search_id, totalAfterFilters, row.user_id]
       );
     }
 
