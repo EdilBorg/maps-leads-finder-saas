@@ -86,6 +86,7 @@ describe('search diagnostics sanitization', () => {
   it('returns generic error summaries for failed and cancelled searches and null otherwise', async () => {
     const values = [
       { status: 'completed', error_summary: null },
+      { status: 'failed', error_summary: null },
       { status: 'failed', error_summary: 'financial_reconcile_failed:{"message":"password=secret"}' },
       { status: 'cancelled', error_summary: 'cancelled_by_user' },
       { status: 'failed', error_summary: 'provider blew up: token=private' },
@@ -97,10 +98,12 @@ describe('search diagnostics sanitization', () => {
       ...values.shift(),
     }] }), async () => {
       const noError = await searchService.getSearchStatus('u', 's');
+      const failedWithoutSummary = await searchService.getSearchStatus('u', 's');
       const failed = await searchService.getSearchStatus('u', 's');
       const cancelled = await searchService.getSearchStatus('u', 's');
       const providerFailure = await searchService.getSearchStatus('u', 's');
       assert.equal(noError.errorSummary, null);
+      assert.equal(failedWithoutSummary.errorSummary, null);
       assert.equal(failed.errorSummary, 'Não foi possível concluir a pesquisa. Tenta novamente mais tarde.');
       assert.equal(cancelled.errorSummary, 'Pesquisa cancelada pelo utilizador.');
       assert.equal(providerFailure.errorSummary, 'Não foi possível concluir a pesquisa. Tenta novamente mais tarde.');
