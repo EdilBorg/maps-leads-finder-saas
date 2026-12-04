@@ -189,14 +189,81 @@ async function acquireEmailLoginLock(client, emailNormalized) {
   return false;
 }
 
+async function countRecentFailedLoginAttempts(db, emailNormalized) {
+  const since = new Date(Date.now() - LOGIN_WINDOW_MS);
+  const { rows } = await db.query(
+    `SELECT created_at FROM login_attempts
+     WHERE email_normalized = $1 AND success = FALSE AND created_at >= $2
+     ORDER BY created_at ASC LIMIT $3`,
+    [emailNormalized, since, MAX_LOGIN_ATTEMPTS]
+  );
+  return rows.length;
+}
+
+/**
+ * Avoid Argon2 work for an already blocked email. This check is only an
+ * optimization: login repeats the authoritative check under the email lock
+ * before recording a failure or accepting the decision.
+ */
+async function precheckEmailLoginLimit(emailNormalized, memoryFailures) {
+  if (memoryFailures && memoryFailures.count >= MAX_LOGIN_ATTEMPTS) {
+    if (!memoryFailures.attempts.length) return { limited: true };
+
+    // Pending fallback attempts must be reconciled idempotently before the
+    // memory entry is removed. Do this before Argon2 and never hold the lock
+    // while password verification runs.
+    let client;
+    let locked = false;
+    let destroyClient = false;
+    try {
+      client = await getPool().connect();
+      locked = await acquireEmailLoginLock(client, emailNormalized);
+      if (!locked) return { limited: true };
+      await persistMemoryEmailFailures(client, emailNormalized);
+      const count = await countRecentFailedLoginAttempts(client, emailNormalized);
+      return { limited: count >= MAX_LOGIN_ATTEMPTS };
+    } catch (err) {
+      if (isTransientDbError(err)) {
+        const current = getMemoryEmailFailures(emailNormalized);
+        if (current && current.count >= MAX_LOGIN_ATTEMPTS) return { limited: true };
+      }
+      console.error('[auth] login precheck unavailable', err && err.code ? err.code : 'DB_ERROR');
+      return { unavailable: true };
+    } finally {
+      if (client) {
+        if (locked) {
+          try {
+            const { rows } = await client.query(
+              'SELECT pg_advisory_unlock(hashtextextended($1, 19477)) AS unlocked',
+              [emailNormalized]
+            );
+            if (!rows[0] || rows[0].unlocked !== true) destroyClient = true;
+          } catch (_) {
+            destroyClient = true;
+          }
+        }
+        client.release(destroyClient ? new Error('advisory lock state could not be confirmed') : undefined);
+      }
+    }
+  }
+
+  try {
+    const count = await countRecentFailedLoginAttempts(getPool(), emailNormalized);
+    return { limited: count >= MAX_LOGIN_ATTEMPTS };
+  } catch (err) {
+    console.error('[auth] login precheck unavailable', err && err.code ? err.code : 'DB_ERROR');
+    return { unavailable: true };
+  }
+}
+
 async function login({ email, password, ip }) {
   if (!isValidEmail(email)) return { ok: false, code: 'INVALID_CREDENTIALS' };
   const emailNormalized = normalizeEmail(email);
   const passwordCandidate = typeof password === 'string' ? password : '';
   const memoryFailures = getMemoryEmailFailures(emailNormalized);
-  if (memoryFailures && memoryFailures.count >= MAX_LOGIN_ATTEMPTS && !memoryFailures.attempts.length) {
-    return { ok: false, code: 'RATE_LIMITED' };
-  }
+  const precheck = await precheckEmailLoginLimit(emailNormalized, memoryFailures);
+  if (precheck.unavailable) return { ok: false, code: 'AUTH_UNAVAILABLE' };
+  if (precheck.limited) return { ok: false, code: 'RATE_LIMITED' };
 
   // Do all potentially memory-heavy verification before reserving a DB client.
   let user;

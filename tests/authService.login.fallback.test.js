@@ -13,6 +13,9 @@ let failAttemptInsert = true;
 let poolLookups = 0;
 let releaseCount = 0;
 let persistedFallbackAttempts = 0;
+let precheckRows = null;
+let precheckBoundaryRows = false;
+let verifyPasswordCalls = 0;
 
 const fakeClient = {
   async query(sql) {
@@ -34,9 +37,16 @@ const fakeClient = {
 };
 
 const fakePool = {
-  async query(sql) {
+  async query(sql, params = []) {
     poolLookups += 1;
     if (sql.includes('SELECT * FROM users')) return { rows: [] };
+    if (sql.includes('SELECT created_at FROM login_attempts')) {
+      const since = params[1];
+      const rows = precheckBoundaryRows
+        ? Array.from({ length: 5 }, () => ({ created_at: since }))
+        : (precheckRows || []).filter((row) => new Date(row.created_at) >= since);
+      return { rows: rows.slice(0, params[2] || 5) };
+    }
     throw new Error('Unexpected fake pool query');
   },
   async connect() { return fakeClient; },
@@ -75,7 +85,7 @@ describe('auth login memory fallback', () => {
       isValidEmail: (email) => typeof email === 'string' && email.includes('@'),
       isValidPassword: () => true,
       hashPassword: async () => 'hash',
-      verifyPassword: async () => false,
+      verifyPassword: async () => { verifyPasswordCalls += 1; return false; },
       generateToken: () => 'synthetic-token',
       hashToken: () => 'synthetic-hash',
     });
@@ -103,8 +113,11 @@ describe('auth login memory fallback', () => {
   });
 
   it('blocks at five failures and fails closed when PostgreSQL cannot validate credentials', async () => {
+    verifyPasswordCalls = 0;
     const limited = await authService.login({ email: 'person@example.com', password: 'incorrect-password' });
     assert.deepEqual(limited, { ok: false, code: 'RATE_LIMITED' });
+    assert.equal(verifyPasswordCalls, 0, 'pending memory failures block before Argon2 after reconciliation');
+    assert.equal(persistedFallbackAttempts, 1, 'fallback attempt was reconciled before the memory block');
 
     memoryFailures = null;
     fakePool.query = async () => {
@@ -112,5 +125,50 @@ describe('auth login memory fallback', () => {
     };
     const unavailable = await authService.login({ email: 'person@example.com', password: 'anything' });
     assert.deepEqual(unavailable, { ok: false, code: 'AUTH_UNAVAILABLE' });
+  });
+
+  it('blocks on five recent PostgreSQL failures before running Argon2', async () => {
+    memoryFailures = null;
+    fakePool.query = async (sql) => {
+      if (sql.includes('SELECT created_at FROM login_attempts')) return { rows: precheckRows || [] };
+      if (sql.includes('SELECT * FROM users')) return { rows: [] };
+      throw new Error('Unexpected fake pool query');
+    };
+    precheckRows = Array.from({ length: 5 }, () => ({ created_at: new Date() }));
+    verifyPasswordCalls = 0;
+    const result = await authService.login({ email: 'person@example.com', password: 'incorrect-password' });
+    assert.deepEqual(result, { ok: false, code: 'RATE_LIMITED' });
+    assert.equal(verifyPasswordCalls, 0);
+    precheckRows = null;
+  });
+
+  it('does not count failures older than the 15-minute window and includes the exact boundary', async () => {
+    fakePool.query = async (sql, params = []) => {
+      if (sql.includes('SELECT created_at FROM login_attempts')) {
+        const since = params[1];
+        const rows = precheckBoundaryRows
+          ? Array.from({ length: 5 }, () => ({ created_at: since }))
+          : (precheckRows || []).filter((row) => new Date(row.created_at) >= since);
+        return { rows: rows.slice(0, params[2]) };
+      }
+      if (sql.includes('SELECT * FROM users')) return { rows: [] };
+      throw new Error('Unexpected fake pool query');
+    };
+    memoryFailures = null;
+    persistedFallbackAttempts = 0;
+    precheckBoundaryRows = false;
+    precheckRows = Array.from({ length: 5 }, () => ({ created_at: new Date(Date.now() - 15 * 60 * 1000 - 1000) }));
+    verifyPasswordCalls = 0;
+    const expired = await authService.login({ email: 'person@example.com', password: 'wrong' });
+    assert.deepEqual(expired, { ok: false, code: 'INVALID_CREDENTIALS' });
+    assert.equal(verifyPasswordCalls, 1);
+
+    precheckBoundaryRows = true;
+    verifyPasswordCalls = 0;
+    const boundary = await authService.login({ email: 'person@example.com', password: 'wrong' });
+    assert.deepEqual(boundary, { ok: false, code: 'RATE_LIMITED' });
+    assert.equal(verifyPasswordCalls, 0);
+    precheckBoundaryRows = false;
+    precheckRows = null;
   });
 });
