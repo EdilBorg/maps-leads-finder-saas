@@ -60,7 +60,7 @@ async function resolveSearchQuotaIntervention({ id, actorUserId, input }) {
     await client.query('BEGIN');
     await lockUserForUpdate(client, userId);
     const { rows: searchRows } = await client.query(
-      `SELECT status FROM searches WHERE id=$1 AND user_id=$2 FOR UPDATE`, [searchId, userId]
+      `SELECT user_id,status FROM searches WHERE id=$1 FOR UPDATE`, [searchId]
     );
     await client.query(
       `SELECT pg_advisory_xact_lock(hashtext($1::text), hashtext($2::text))`, [String(searchId), 'tomtom']
@@ -80,10 +80,10 @@ async function resolveSearchQuotaIntervention({ id, actorUserId, input }) {
       transactionCommitted = true;
       return { ok: true, replayed: true, status: intervention.resolution_action === 'confirm_sent' ? 'committed' : 'released' };
     }
-    if (!searchRows[0]) {
-      throw interventionError('SEARCH_QUOTA_INTERVENTION_SEARCH_NOT_FOUND', 'A pesquisa associada já não está disponível.');
+    if (searchRows[0] && String(searchRows[0].user_id) !== String(userId)) {
+      throw interventionError('SEARCH_QUOTA_INTERVENTION_SEARCH_NOT_FOUND', 'A pesquisa associada não pertence ao utilizador da intervenção.');
     }
-    if (searchRows[0].status === 'running') {
+    if (searchRows[0] && searchRows[0].status === 'running') {
       throw interventionError('SEARCH_QUOTA_INTERVENTION_SEARCH_ACTIVE', 'A pesquisa ainda está activa.');
     }
     const { rows: activeRemote } = await client.query(

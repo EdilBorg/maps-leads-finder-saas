@@ -323,6 +323,135 @@ describe('search quota PG integration', { skip: !RUN }, () => {
     assert.equal(usage.reserved, 0);
   });
 
+  it('recovers and releases a pending Free hold when its search row was deleted', async () => {
+    const userId = await makeUser();
+    const searchId = await makeSearch(userId);
+    await reserve(userId, searchId, 100);
+    await pool.query(`UPDATE searches SET status='failed',providers_used='[]'::jsonb WHERE id=$1`, [searchId]);
+    await pool.query(
+      `UPDATE search_quota_holds SET status='pending_remote',hold_expires_at=NULL,
+         updated_at=NOW()-INTERVAL '10 minutes' WHERE search_id=$1`, [searchId]
+    );
+    await pool.query(`DELETE FROM searches WHERE id=$1 AND user_id=$2`, [searchId, userId]);
+
+    const [first, retry] = await Promise.all([
+      quota.recoverOrphanedSearchQuotaHolds({ limit: 10000 }),
+      quota.recoverOrphanedSearchQuotaHolds({ limit: 10000 }),
+    ]);
+    assert.ok(first.held + retry.held >= 1);
+    const { rows: holds } = await pool.query(
+      `SELECT id,status FROM search_quota_holds WHERE search_id=$1 AND user_id=$2`, [searchId, userId]
+    );
+    assert.equal(holds.length, 1);
+    assert.equal(holds[0].status, 'pending_remote');
+    const { rows: interventions } = await pool.query(
+      `SELECT id,status,search_id,user_id FROM search_quota_recovery_interventions WHERE hold_id=$1`, [holds[0].id]
+    );
+    assert.equal(interventions.length, 1);
+    assert.equal(interventions[0].status, 'open');
+    assert.equal(String(interventions[0].search_id), String(searchId));
+    assert.equal(String(interventions[0].user_id), String(userId));
+
+    const adminService = require('../src/services/searchQuotaInterventionService');
+    const listed = await adminService.listPendingSearchQuotaInterventions({ limit: 100 });
+    assert.equal(listed.some((item) => String(item.id) === String(interventions[0].id)
+      && item.search_status === null), true);
+    const input = {
+      action: 'confirm_not_sent', evidenceType: 'request_trace',
+      evidence: 'Retention audit confirms no outbound provider request was sent.',
+    };
+    const resolved = await adminService.resolveSearchQuotaIntervention({ id: interventions[0].id, actorUserId: userId, input });
+    const replay = await adminService.resolveSearchQuotaIntervention({ id: interventions[0].id, actorUserId: userId, input });
+    assert.equal(resolved.status, 'released');
+    assert.equal(replay.replayed, true);
+    const { rows: finalHold } = await pool.query(
+      `SELECT status FROM search_quota_holds WHERE id=$1`, [holds[0].id]
+    );
+    assert.equal(finalHold[0].status, 'released');
+    const { rows: audit } = await pool.query(
+      `SELECT status,resolution_action,evidence,actor_user_id FROM search_quota_recovery_interventions WHERE id=$1`,
+      [interventions[0].id]
+    );
+    assert.equal(audit.length, 1);
+    assert.equal(audit[0].status, 'resolved');
+    assert.equal(audit[0].resolution_action, 'confirm_not_sent');
+    assert.equal(audit[0].evidence, input.evidence);
+    assert.equal(String(audit[0].actor_user_id), String(userId));
+    const usage = await quota.getQuotaUsage(userId, 'free');
+    assert.equal(usage.used, 0);
+    assert.equal(usage.reserved, 0);
+  });
+
+  it('consumes and idempotently resolves a deleted-search Free hold after sent evidence', async () => {
+    const userId = await makeUser();
+    const searchId = await makeSearch(userId);
+    await reserve(userId, searchId, 400);
+    await pool.query(`UPDATE searches SET status='failed',providers_used='[]'::jsonb WHERE id=$1`, [searchId]);
+    await pool.query(
+      `UPDATE search_quota_holds SET status='pending_remote',hold_expires_at=NULL,
+         updated_at=NOW()-INTERVAL '10 minutes' WHERE search_id=$1`, [searchId]
+    );
+    await pool.query(`DELETE FROM searches WHERE id=$1 AND user_id=$2`, [searchId, userId]);
+    await quota.recoverOrphanedSearchQuotaHolds({ limit: 10000 });
+    const { rows } = await pool.query(
+      `SELECT i.id,h.id AS hold_id FROM search_quota_recovery_interventions i
+       JOIN search_quota_holds h ON h.id=i.hold_id WHERE i.search_id=$1`, [searchId]
+    );
+    assert.equal(rows.length, 1);
+    const adminService = require('../src/services/searchQuotaInterventionService');
+    const input = {
+      action: 'confirm_sent', evidenceType: 'provider_confirmation',
+      evidence: 'Provider account audit confirms this request was accepted.',
+    };
+    const first = await adminService.resolveSearchQuotaIntervention({ id: rows[0].id, actorUserId: userId, input });
+    const retry = await adminService.resolveSearchQuotaIntervention({ id: rows[0].id, actorUserId: userId, input });
+    assert.equal(first.status, 'committed');
+    assert.equal(retry.replayed, true);
+    await assert.rejects(
+      adminService.resolveSearchQuotaIntervention({
+        id: rows[0].id, actorUserId: userId,
+        input: { ...input, action: 'confirm_not_sent', evidenceType: 'request_trace' },
+      }),
+      { code: 'SEARCH_QUOTA_INTERVENTION_ALREADY_RESOLVED' }
+    );
+    const { rows: holdRows } = await pool.query(`SELECT status,units FROM search_quota_holds WHERE id=$1`, [rows[0].hold_id]);
+    assert.equal(holdRows[0].status, 'committed');
+    assert.equal(Number(holdRows[0].units), 2);
+    const usage = await quota.getQuotaUsage(userId, 'free');
+    assert.equal(usage.used, 2);
+    assert.equal(usage.reserved, 0);
+    const { rows: audit } = await pool.query(
+      `SELECT status,resolution_action,evidence FROM search_quota_recovery_interventions WHERE id=$1`, [rows[0].id]
+    );
+    assert.deepEqual(audit, [{ status: 'resolved', resolution_action: 'confirm_sent', evidence: input.evidence }]);
+  });
+
+  it('continues to block resolution while the associated search is running', async () => {
+    const userId = await makeUser();
+    const searchId = await makeSearch(userId);
+    await reserve(userId, searchId, 100);
+    await pool.query(
+      `UPDATE search_quota_holds SET status='pending_remote',hold_expires_at=NULL,
+         updated_at=NOW()-INTERVAL '10 minutes' WHERE search_id=$1`, [searchId]
+    );
+    await quota.recoverOrphanedSearchQuotaHolds({ limit: 10000 });
+    const { rows } = await pool.query(`SELECT id FROM search_quota_recovery_interventions WHERE search_id=$1`, [searchId]);
+    assert.equal(rows.length, 1);
+    const adminService = require('../src/services/searchQuotaInterventionService');
+    await assert.rejects(
+      adminService.resolveSearchQuotaIntervention({
+        id: rows[0].id, actorUserId: userId,
+        input: {
+          action: 'confirm_not_sent', evidenceType: 'request_trace',
+          evidence: 'Gateway trace confirms no request was transmitted.',
+        },
+      }),
+      { code: 'SEARCH_QUOTA_INTERVENTION_SEARCH_ACTIVE' }
+    );
+    const { rows: holdRows } = await pool.query(`SELECT status FROM search_quota_holds WHERE search_id=$1`, [searchId]);
+    assert.equal(holdRows[0].status, 'pending_remote');
+  });
+
   it('routes an uncertain DataForSEO send without an ID to intervention without inventing an ID', async () => {
     const userId = await makeUser();
     const searchId = await makeSearch(userId);

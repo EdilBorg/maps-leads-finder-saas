@@ -313,6 +313,7 @@ async function recoverOrphanedSearchQuotaHolds({ limit = 100 } = {}) {
         `SELECT status, providers_used, filters FROM searches WHERE id = $1 AND user_id = $2`,
         [candidate.search_id, candidate.user_id]
       );
+      const searchMissing = searches.length === 0;
       await client.query('SELECT pg_advisory_xact_lock(hashtext($1::text), hashtext($2::text))',
         [String(candidate.search_id), 'tomtom']);
       const { rows: activeRemote } = await client.query(
@@ -330,7 +331,11 @@ async function recoverOrphanedSearchQuotaHolds({ limit = 100 } = {}) {
         try { filters = JSON.parse(filters); } catch (_) { filters = {}; }
       }
       if (!filters || typeof filters !== 'object') filters = {};
-      const state = classifyProviderState(providers);
+      // A retention deletion removes the evidence row, not the uncertain
+      // remote operation represented by the commercial hold. Treat that
+      // absence as unknown so recovery protects the units and audits a
+      // resolvable intervention instead of inferring a pre-send failure.
+      const state = searchMissing ? 'unknown' : classifyProviderState(providers);
       let transition;
       if (activeRemote.length) {
         transition = await markSearchQuotaPendingRemote(client, candidate);
