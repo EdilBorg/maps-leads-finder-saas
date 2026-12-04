@@ -64,6 +64,19 @@ describe('settings and plans UI', () => {
     assert.doesNotMatch(body, /USD 19\.99/);
   });
 
+  it('uses catalogue price for checkout original and keeps converted quote separate', () => {
+    const start = app.indexOf('function openSubscribeModal()');
+    const end = app.indexOf('\n  async function handleBillingReturn()', start + 10);
+    const modal = app.slice(start, end > 0 ? end : start + 20000);
+    assert.match(modal, /formatPlanPrice\(pro\)/);
+    assert.match(modal, /checkout-price[^\n]*originalPlanPrice/);
+    assert.match(modal, /Original[\s\S]{0,120}originalPlanPrice/);
+    assert.doesNotMatch(modal, /\$19\.99/);
+    assert.match(modal, /formatMajor\(res\.data\.amountMajor, res\.data\.currency, digits\)/);
+    assert.match(modal, /id="checkout-amount"/);
+    assert.match(modal, /if \(!currency\) return '—'/);
+  });
+
   it('formats USD prices with dollar sign', () => {
     assert.match(app, /'\$' \+ n\.toFixed\(2\)/);
   });

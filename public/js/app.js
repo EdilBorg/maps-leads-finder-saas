@@ -3437,6 +3437,15 @@
       return;
     }
 
+    function formatPlanPrice(plan) {
+      if (!plan || plan.priceCents == null || !Number.isFinite(Number(plan.priceCents))) return '—';
+      var currency = String(plan.currency || '').trim().toUpperCase();
+      if (!currency) return '—';
+      var amount = (Number(plan.priceCents) / 100).toFixed(2);
+      return currency === 'USD' ? '$' + amount : amount + ' ' + currency;
+    }
+    var originalPlanPrice = formatPlanPrice(pro);
+
     // Display names and logo paths for known gateway methods
     var METHOD_META = {
       mpesa: { label: 'M-Pesa', logo: '/img/payments/mpesa.jpeg' },
@@ -3473,14 +3482,14 @@
     body.innerHTML =
       '<div class="checkout-pro-header">' +
       '<p class="checkout-plan-name" id="subscribe-modal-title">PRO</p>' +
-      '<p class="checkout-price">$19.99</p>' +
+      '<p class="checkout-price">' + esc(originalPlanPrice) + '</p>' +
       '</div>' +
       '<p class="checkout-methods-label">Método de pagamento</p>' +
       '<div class="checkout-methods-grid" role="radiogroup" aria-label="Método de pagamento">' +
       (cardsHtml || '<p class="muted">Nenhum método disponível.</p>') +
       '</div>' +
       '<div class="checkout-summary" id="checkout-summary" hidden>' +
-      '<div class="checkout-summary-row"><span class="label">Original</span><span class="value">$19.99</span></div>' +
+      '<div class="checkout-summary-row"><span class="label">Original</span><span class="value">' + esc(originalPlanPrice) + '</span></div>' +
       '<div class="checkout-summary-row"><span class="label">A pagar</span><span class="value value-strong" id="checkout-amount">—</span></div>' +
       '<div class="fx-hint" id="checkout-fx-hint" hidden></div>' +
       '</div>' +
@@ -3516,12 +3525,13 @@
 
     function formatMajor(amount, currency, digits) {
       var n = Number(amount);
-      if (!Number.isFinite(n)) return '—';
+      if (!Number.isFinite(n) || !currency || !String(currency).trim()) return '—';
+      var currencyCode = String(currency).trim();
       var d = Number.isFinite(digits) ? digits : 2;
       try {
-        return n.toLocaleString(undefined, { minimumFractionDigits: d, maximumFractionDigits: d }) + ' ' + currency;
+        return n.toLocaleString(undefined, { minimumFractionDigits: d, maximumFractionDigits: d }) + ' ' + currencyCode;
       } catch (_) {
-        return n.toFixed(d) + ' ' + currency;
+        return n.toFixed(d) + ' ' + currencyCode;
       }
     }
 
