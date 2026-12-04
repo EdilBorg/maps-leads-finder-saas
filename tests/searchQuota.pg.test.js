@@ -97,6 +97,25 @@ describe('search quota PG integration', { skip: !RUN }, () => {
     assert.equal(view.usage.searchesAvailable, 0);
   });
 
+  it('does not expose internal provider identifiers through public search status or results', async () => {
+    const userId = await makeUser();
+    const searchId = await makeSearch(userId);
+    await pool.query(
+      `UPDATE searches SET providers_used=$2::jsonb, error_summary=$3 WHERE id=$1`,
+      [searchId, JSON.stringify([
+        { code: 'dataforseo', status: 'completed', count: 10 },
+        { code: 'tomtom', status: 'no_results', count: 0 },
+      ]), 'financial_reconcile_failed:private database error']
+    );
+
+    const searchService = require('../src/services/searchService');
+    const status = await searchService.getSearchStatus(userId, searchId);
+    const results = await searchService.getSearchResults(userId, searchId);
+    assert.equal(Object.hasOwn(status, 'providers'), false);
+    assert.equal(Object.hasOwn(results, 'providers'), false);
+    assert.doesNotMatch(status.errorSummary, /financial_reconcile_failed|database error/i);
+  });
+
   it('serializes concurrent reservations and replays one search idempotently', async () => {
     const userId = await makeUser();
     const ids = await Promise.all(Array.from({ length: 7 }, () => makeSearch(userId)));

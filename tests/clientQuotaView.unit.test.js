@@ -59,6 +59,9 @@ describe('settings and plans UI', () => {
     assert.match(body, /Plano/);
     assert.match(body, /Pesquisas utilizadas/);
     assert.match(body, /Próxima renovação/);
+    assert.match(body, /proPlan/);
+    assert.match(body, /fmtMoney\(proPlan && proPlan\.priceCents, proPlan && proPlan\.currency\)/);
+    assert.doesNotMatch(body, /USD 19\.99/);
   });
 
   it('formats USD prices with dollar sign', () => {

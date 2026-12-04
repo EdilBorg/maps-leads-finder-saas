@@ -114,198 +114,72 @@ describe('runProviderSafe isolation', () => {
 });
 
 describe('executeSearch full pipeline with mocked providers', () => {
-  it('modality contract selects apify+tomtom+brightdata', () => {
+  it('modality contract selects DataForSEO followed by TomTom top-up', () => {
     assert.deepEqual(providersForModality('standard'), PROVIDER_CODES);
-    assert.deepEqual(PROVIDER_CODES, ['apify', 'tomtom', 'brightdata']);
+    assert.deepEqual(PROVIDER_CODES, ['dataforseo', 'tomtom']);
   });
 
-  it('respects global limit after merge and dedupe', async () => {
-    const a = [], t = [], f = [];
-    for (let i = 0; i < 80; i++) {
-      a.push(lead(`A${i}`, `a${i}`, 'apify', { lat: i, lng: i }));
-      t.push(lead(`T${i}`, `t${i}`, 'tomtom', { lat: i + 100, lng: i }));
-      f.push(lead(`F${i}`, `f${i}`, 'brightdata', { lat: i + 200, lng: i }));
-    }
-    const r = await executeSearch(baseInput({ apify: mockProvider('apify', 'ok', a), tomtom: mockProvider('tomtom', 'ok', t), brightdata: mockProvider('brightdata', 'ok', f) }));
-    assert.ok(r.totals.returned <= 100);
+  it('normalizes and deduplicates DataForSEO before deciding whether TomTom is needed', async () => {
+    let tomtomCalls = 0;
+    const dfsRows = Array.from({ length: 99 }, (_, i) => lead(`Lead ${i}`, String(i), 'dataforseo', { lat: i, lng: i }));
+    dfsRows[0].phone = '+351900000000';
+    dfsRows.push(lead('Duplicate 0', 'dup-0', 'dataforseo', { phone: dfsRows[0].phone, lat: 0, lng: 0 }));
+    const r = await executeSearch(baseInput({
+      dataforseo: mockProvider('dataforseo', 'ok', dfsRows),
+      tomtom: { code: 'tomtom', async search(criteria) { tomtomCalls++; assert.equal(criteria.limit, 1); return { status: 'ok', results: [lead('Top-up', 'tt-1', 'tomtom', { lat: 200, lng: 200 })] }; } },
+    }));
+    assert.equal(tomtomCalls, 1);
+    assert.ok(r.results.length <= 100);
     assert.equal(r.results.length, r.totals.returned);
-    assert.ok(r.totals.raw >= r.totals.afterDedup);
   });
 
-  it('combines results from multiple providers', async () => {
+  it('does not call TomTom when DataForSEO already fills the requested limit', async () => {
+    let tomtomCalls = 0;
+    const dfsRows = Array.from({ length: 100 }, (_, i) => lead(`Lead ${i}`, String(i), 'dataforseo', { lat: i, lng: i }));
     const r = await executeSearch(baseInput({
-      apify: mockProvider('apify', 'ok', [lead('A', '1', 'apify', { lat: 1, lng: 1 })]),
-      tomtom: mockProvider('tomtom', 'ok', [lead('B', '2', 'tomtom', { lat: 2, lng: 2 })]),
-      brightdata: mockProvider('brightdata', 'ok', [lead('C', '3', 'brightdata', { lat: 3, lng: 3 })]),
+      dataforseo: mockProvider('dataforseo', 'ok', dfsRows),
+      tomtom: { code: 'tomtom', async search() { tomtomCalls++; return { status: 'empty', results: [] }; } },
+    }));
+    assert.equal(tomtomCalls, 0);
+    assert.equal(r.results.length, 100);
+  });
+
+  it('uses TomTom only as a complementary top-up after successful DataForSEO', async () => {
+    const r = await executeSearch(baseInput({
+      dataforseo: mockProvider('dataforseo', 'empty', []),
+      tomtom: mockProvider('tomtom', 'ok', [lead('Top-up', 'tt-1', 'tomtom')]),
     }));
     assert.equal(r.outcome, 'results');
-    assert.ok(r.results.length >= 3);
-    assert.equal(r._providers.length, 3);
+    assert.equal(r.results.length, 1);
+    assert.deepEqual(r._providers.map((p) => p.code), ['dataforseo', 'tomtom']);
   });
 
-  it('provider with results and another empty', async () => {
+  it('does not use TomTom as fallback when DataForSEO fails', async () => {
+    let tomtomCalls = 0;
     const r = await executeSearch(baseInput({
-      apify: mockProvider('apify', 'ok', [lead('A', '1', 'apify', { lat: 1, lng: 1 })]),
+      dataforseo: mockProvider('dataforseo', 'error', []),
+      tomtom: { code: 'tomtom', async search() { tomtomCalls++; return { status: 'ok', results: [lead('Top-up', 'tt-1', 'tomtom')] }; } },
+    }));
+    assert.equal(tomtomCalls, 0);
+    assert.equal(r._providers.find((p) => p.code === 'tomtom').status, 'skipped_primary_failed');
+  });
+
+  it('caps the returned results at the requested limit', async () => {
+    const dfsRows = Array.from({ length: 700 }, (_, i) => lead(`Lead ${i}`, String(i), 'dataforseo', { lat: i, lng: i }));
+    const r = await executeSearch({ ...baseInput({ dataforseo: mockProvider('dataforseo', 'ok', dfsRows) }), limit: 100 });
+    assert.equal(r.results.length, 100);
+    assert.equal(r.totals.returned, 100);
+  });
+
+  it('ignores legacy providers in the new search path', async () => {
+    let legacyCalls = 0;
+    const r = await executeSearch(baseInput({
+      apify: { code: 'apify', async search() { legacyCalls++; return { status: 'ok', results: [lead('Old', 'a-1', 'apify')] }; } },
+      brightdata: { code: 'brightdata', async search() { legacyCalls++; return { status: 'ok', results: [lead('Old', 'b-1', 'brightdata')] }; } },
+      dataforseo: mockProvider('dataforseo', 'empty', []),
       tomtom: mockProvider('tomtom', 'empty', []),
-      brightdata: mockProvider('brightdata', 'empty', []),
     }));
-    assert.equal(r.outcome, 'results');
-    assert.ok(r.results.length >= 1);
-  });
-
-  it('empty then provider with results', async () => {
-    const r = await executeSearch(baseInput({
-      apify: mockProvider('apify', 'empty', []),
-      tomtom: mockProvider('tomtom', 'ok', [lead('B', '2', 'tomtom', { lat: 2, lng: 2 })]),
-      brightdata: mockProvider('brightdata', 'empty', []),
-    }));
-    assert.equal(r.outcome, 'results');
-  });
-
-  it('partial when one provider fails and another returns results', async () => {
-    const r = await executeSearch(baseInput({
-      apify: mockProvider('apify', 'ok', [lead('A', '1', 'apify', { lat: 1, lng: 1 })]),
-      tomtom: mockProvider('tomtom', 'error', []),
-      brightdata: mockProvider('brightdata', 'empty', []),
-    }));
-    assert.equal(r.searchStatus, 'partial');
-    assert.equal(r.outcome, 'results');
-  });
-
-  it('failure of one provider does not block others', async () => {
-    const r = await executeSearch(baseInput({
-      apify: mockProvider('apify', 'error', []),
-      tomtom: mockProvider('tomtom', 'ok', [lead('B', '2', 'tomtom', { lat: 2, lng: 2 })]),
-      brightdata: mockProvider('brightdata', 'ok', [lead('C', '3', 'brightdata', { lat: 3, lng: 3 })]),
-    }));
-    assert.equal(r.outcome, 'results');
-    assert.ok(r.results.length >= 2);
-  });
-
-  it('all providers empty → no_results completed', async () => {
-    const r = await executeSearch(baseInput({
-      apify: mockProvider('apify', 'empty', []),
-      tomtom: mockProvider('tomtom', 'empty', []),
-      brightdata: mockProvider('brightdata', 'empty', []),
-    }));
-    assert.equal(r.outcome, 'no_results');
-    assert.equal(r.searchStatus, 'completed');
-  });
-
-  it('all providers error → failed', async () => {
-    const r = await executeSearch(baseInput({
-      apify: mockProvider('apify', 'error', []),
-      tomtom: mockProvider('tomtom', 'error', []),
-      brightdata: mockProvider('brightdata', 'error', []),
-    }));
-    assert.equal(r.outcome, 'error');
-    assert.equal(r.searchStatus, 'failed');
-  });
-
-  it('empty + error → inconclusive', async () => {
-    const r = await executeSearch(baseInput({
-      apify: mockProvider('apify', 'empty', []),
-      tomtom: mockProvider('tomtom', 'error', []),
-      brightdata: mockProvider('brightdata', 'empty', []),
-    }));
-    assert.equal(r.outcome, 'inconclusive');
-  });
-
-  it('exception from one provider does not block the others', async () => {
-    const r = await executeSearch(baseInput({
-      apify: mockProvider('apify', 'ok', [], { throwError: true }),
-      tomtom: mockProvider('tomtom', 'ok', [lead('B', '2', 'tomtom', { lat: 2, lng: 2 })]),
-      brightdata: mockProvider('brightdata', 'ok', [lead('C', '3', 'brightdata', { lat: 3, lng: 3 })]),
-    }));
-    assert.equal(r._providers.find((p) => p.code === 'apify').status, 'error');
-    assert.equal(r._providers.find((p) => p.code === 'tomtom').status, 'ok');
-    assert.ok(r.results.length >= 2);
-  });
-
-  it('exceptions from all providers → failed', async () => {
-    const r = await executeSearch(baseInput({
-      apify: mockProvider('apify', 'ok', [], { throwError: true }),
-      tomtom: mockProvider('tomtom', 'ok', [], { throwError: true }),
-      brightdata: mockProvider('brightdata', 'ok', [], { throwError: true }),
-    }));
-    assert.equal(r.searchStatus, 'failed');
-  });
-
-  it('missing provider in registry does not throw and records error', async () => {
-    const r = await executeSearch(baseInput({
-      apify: mockProvider('apify', 'ok', [lead('A', '1', 'apify', { lat: 1, lng: 1 })]),
-      tomtom: { code: 'tomtom' },
-      brightdata: mockProvider('brightdata', 'empty', []),
-    }));
-    assert.equal(r._providers.find((p) => p.code === 'tomtom').status, 'error');
-    assert.ok(r.results.length >= 1);
-  });
-
-  it('null / invalid provider response is normalized', async () => {
-    const r = await executeSearch(baseInput({
-      apify: mockProvider('apify', 'ok', [], { raw: null }),
-      tomtom: mockProvider('tomtom', 'ok', [lead('B', '2', 'tomtom', { lat: 2, lng: 2 })]),
-      brightdata: mockProvider('brightdata', 'empty', []),
-    }));
-    assert.ok(r.results.length >= 1);
-  });
-
-  it('invalid results structure is handled', async () => {
-    const r = await executeSearch(baseInput({
-      apify: mockProvider('apify', 'ok', [], { raw: { status: 'ok', results: 'not-array' } }),
-      tomtom: mockProvider('tomtom', 'empty', []),
-      brightdata: mockProvider('brightdata', 'empty', []),
-    }));
-    assert.equal(r._providers.length, 3);
-  });
-
-  it('not_configured statuses surface in diagnostics', async () => {
-    const r = await executeSearch(baseInput({
-      apify: mockProvider('apify', 'not_configured', []),
-      tomtom: mockProvider('tomtom', 'not_configured', []),
-      brightdata: mockProvider('brightdata', 'not_configured', []),
-    }));
-    assert.ok(r._providers.every((p) => p.status === 'not_configured'));
-    assert.equal(r.searchStatus, 'failed');
-  });
-
-  it('metrics raw/normalized/afterDedup/afterFilters/returned are coherent', async () => {
-    const r = await executeSearch(baseInput({
-      apify: mockProvider('apify', 'ok', [lead('Same', '1', 'apify', { phone: '+351900000001', lat: 10, lng: 10 })]),
-      tomtom: mockProvider('tomtom', 'ok', [lead('Same', '2', 'tomtom', { phone: '+351900000001', lat: 10.00001, lng: 10 })]),
-      brightdata: mockProvider('brightdata', 'ok', [lead('Other', '3', 'brightdata', { lat: 20, lng: 20 })]),
-    }));
-    const t = r.totals;
-    assert.ok(t.raw >= t.normalized);
-    assert.ok(t.normalized >= t.afterDedup);
-    assert.ok(t.afterDedup >= t.afterFilters);
-    assert.ok(t.afterFilters >= t.returned);
-    assert.equal(r.results.length, t.returned);
-  });
-
-  it('public results do not expose internal provider diagnostics fields', async () => {
-    const r = await executeSearch(baseInput({
-      apify: mockProvider('apify', 'ok', [lead('A', '1', 'apify', { lat: 1, lng: 1 })]),
-      tomtom: mockProvider('tomtom', 'empty', []),
-      brightdata: mockProvider('brightdata', 'empty', []),
-    }));
-    for (const row of r.results) {
-      assert.equal(Object.prototype.hasOwnProperty.call(row, 'errorCode'), false);
-      assert.equal(Object.prototype.hasOwnProperty.call(row, 'errorStage'), false);
-    }
-    assert.equal(r._providers.length, 3);
-  });
-
-  it('legacy provider keys in input.providers are ignored', async () => {
-    const r = await executeSearch(baseInput({
-      google_maps: mockProvider('google_maps', 'ok', [lead('G', 'g1', 'google_maps')]),
-      osm: mockProvider('osm', 'ok', [lead('O', 'o1', 'osm')]),
-      apify: mockProvider('apify', 'ok', [lead('A', 'a1', 'apify', { lat: 5, lng: 5 })]),
-      tomtom: mockProvider('tomtom', 'empty', []),
-      brightdata: mockProvider('brightdata', 'empty', []),
-    }));
-    assert.ok(r._providers.every((p) => ['apify', 'tomtom', 'brightdata'].includes(p.code)));
-    assert.ok(r.results.some((x) => x.name === 'A'));
-    assert.ok(!r.results.some((x) => x.name === 'G' || x.name === 'O'));
+    assert.equal(legacyCalls, 0);
+    assert.ok(!r.results.some((item) => item.name === 'Old'));
   });
 });

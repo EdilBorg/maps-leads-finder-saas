@@ -3288,6 +3288,10 @@
     ]);
 
     const data = (qRes && qRes.data) || {};
+    const plans = ((pRes && pRes.data && pRes.data.plans) || []);
+    const proPlan = plans.find(function (plan) {
+      return String(plan && plan.name || '').trim().toLowerCase() === 'pro';
+    }) || null;
     const current = data.currentPlan || null;
     const usage = data.usage || {};
     const sub = data.subscription || null;
@@ -3366,7 +3370,7 @@
 
       html += '<div class="billing-card billing-card-pro">';
       html += '<div style="font-size:.75rem;font-weight:700;letter-spacing:.08em">PRO</div>';
-      html += '<div class="billing-pro-price">USD 19.99 <span>/ 30 dias</span></div>';
+      html += '<div class="billing-pro-price">' + esc(fmtMoney(proPlan && proPlan.priceCents, proPlan && proPlan.currency)) + ' <span>/ 30 dias</span></div>';
       html += '<ul class="billing-benefits">';
       html += '<li>30 pesquisas por ciclo de 30 dias</li>';
       html += '<li>Até 300 resultados por pesquisa: 1 pesquisa</li>';
@@ -3381,7 +3385,7 @@
       if (openBtn) openBtn.addEventListener('click', function () { openSubscribeModal(); });
     }
 
-    window.__billingPlansCache = ((pRes && pRes.data && pRes.data.plans) || []);
+    window.__billingPlansCache = plans;
     window.__billingMethodsCache = ((methRes && methRes.data && methRes.data.methods) || []);
     window.__billingGatewayOk = !!(methRes && methRes.data && methRes.data.gatewayConfigured);
 

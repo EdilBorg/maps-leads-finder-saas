@@ -58,8 +58,8 @@ describe('quotaService trial global TomTom', () => {
     assert.match(src, /Quota global TomTom esgotada/);
   });
 
-  it('Bright Data geocode is pre-reserved', () => {
-    assert.match(src, /greserve-geo/);
+  it('does not reserve TomTom Discover quota for legacy Bright Data geocoding', () => {
+    assert.doesNotMatch(src, /greserve-geo/);
   });
 
   it('commit passes pricing snapshot fields', () => {
@@ -71,16 +71,17 @@ describe('quotaService trial global TomTom', () => {
   });
 });
 
-describe('paymentService concurrent idempotency', () => {
-  const src = fs.readFileSync(path.join(__dirname, '../src/services/paymentService.js'), 'utf8');
+describe('PayZeno checkout idempotency', () => {
+  const src = fs.readFileSync(path.join(__dirname, '../src/services/payzenoService.js'), 'utf8');
 
-  it('re-checks idempotency_key inside transaction', () => {
-    assert.match(src, /FOR SHARE/);
+  it('uses the unique idempotency constraint and rereads a concurrent insert', () => {
+    assert.match(src, /ON CONFLICT \(idempotency_key\) DO NOTHING/);
+    assert.match(src, /SELECT \* FROM payments WHERE idempotency_key = \$1 AND user_id = \$2/);
   });
 
-  it('handles unique_violation 23505 as replay', () => {
-    assert.match(src, /23505/);
+  it('returns the existing checkout after an idempotent replay', () => {
     assert.match(src, /replayed: true/);
+    assert.match(src, /checkoutId: payment\.external_checkout_id/);
   });
 });
 

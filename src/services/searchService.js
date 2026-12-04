@@ -229,9 +229,8 @@ async function startSearch(opts) {
           opts.userId, opts.query, opts.location,
           JSON.stringify({ ...(opts.filters || {}), limit, quotaMode: 'pending' }),
           JSON.stringify([
-            { code: 'apify', status: 'pending', count: 0 },
+            { code: 'dataforseo', status: 'pending', count: 0 },
             { code: 'tomtom', status: 'pending', count: 0 },
-            { code: 'brightdata', status: 'pending', count: 0 },
           ]),
           String(RETENTION_DAYS),
         ]
@@ -996,7 +995,7 @@ async function cancelSearch(userId, searchId) {
 async function getSearchStatus(userId, searchId) {
   const pool = getPool();
   const { rows } = await pool.query(
-    `SELECT id, query, location, filters, status, providers_used,
+    `SELECT id, query, location, filters, status,
             total_raw, total_normalized, total_after_dedup, total_after_filters,
             error_summary, created_at, started_at, completed_at
      FROM searches WHERE id=$1 AND user_id=$2`,
@@ -1004,13 +1003,11 @@ async function getSearchStatus(userId, searchId) {
   );
   if (!rows[0]) return null;
   const s = rows[0];
-  const providers = Array.isArray(s.providers_used) ? s.providers_used : [];
   return {
     searchId: s.id,
     query: s.query,
     location: s.location,
     status: s.status,
-    providers,
     totals: {
       raw: s.total_raw,
       normalized: s.total_normalized,
@@ -1018,7 +1015,11 @@ async function getSearchStatus(userId, searchId) {
       afterFilters: s.total_after_filters,
       limit: s.filters && s.filters.limit != null ? s.filters.limit : null,
     },
-    errorSummary: s.error_summary,
+    errorSummary: s.error_summary
+      ? (s.status === 'cancelled'
+        ? 'Pesquisa cancelada pelo utilizador.'
+        : 'Não foi possível concluir a pesquisa. Tenta novamente mais tarde.')
+      : null,
     createdAt: s.created_at,
     startedAt: s.started_at,
     completedAt: s.completed_at,
@@ -1070,7 +1071,7 @@ async function listSearches(userId, { limit = 20, offset = 0 } = {}) {
 async function getSearchResults(userId, searchId) {
   const pool = getPool();
   const search = await pool.query(
-    `SELECT id, query, location, filters, status, total_after_filters, providers_used,
+    `SELECT id, query, location, filters, status, total_after_filters,
             total_raw, total_normalized, total_after_dedup, created_at
      FROM searches WHERE id=$1 AND user_id=$2`, [searchId, userId]
   );
@@ -1083,7 +1084,6 @@ async function getSearchResults(userId, searchId) {
         status: s.status, resultsCount: 0, createdAt: s.created_at,
       },
       results: [],
-      providers: [],
       totals: { raw: 0, afterDedup: 0, afterFilters: 0 },
     };
   }
@@ -1099,7 +1099,6 @@ async function getSearchResults(userId, searchId) {
       status: s.status, resultsCount: s.total_after_filters, createdAt: s.created_at,
     },
     results: rows.map(mapPublicRow),
-    providers: Array.isArray(s.providers_used) ? s.providers_used : [],
     totals: {
       raw: s.total_raw,
       normalized: s.total_normalized,
