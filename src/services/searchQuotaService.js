@@ -269,7 +269,7 @@ async function persistOpenRecoveryIntervention(client, candidate) {
   const { rows } = await client.query(
     `INSERT INTO search_quota_recovery_interventions
        (hold_id,user_id,search_id,status,reason)
-     VALUES ($1,$2,$3,'open','orphaned_free_quota_outcome_unknown')
+     VALUES ($1,$2,$3,'open','orphaned_search_quota_outcome_unknown')
      ON CONFLICT (hold_id) DO NOTHING
      RETURNING id`,
     [candidate.hold_id, candidate.user_id, candidate.search_id]
@@ -280,7 +280,7 @@ async function persistOpenRecoveryIntervention(client, candidate) {
     [candidate.hold_id]
   );
   if (!existing[0] || existing[0].status !== 'open') {
-    const err = new Error('Open Free quota recovery intervention could not be preserved.');
+    const err = new Error('Open search quota recovery intervention could not be preserved.');
     err.code = 'SEARCH_QUOTA_INTERVENTION_PERSIST_FAILED';
     throw err;
   }
@@ -432,7 +432,7 @@ async function recoverOrphanedSearchQuotaHolds({ limit = 100 } = {}) {
         }
         transition = await markSearchQuotaPendingRemote(client, candidate);
         result.held += transition.pendingRemote ? 1 : 0;
-        if (candidate.quota_type === 'free' && transition.pendingRemote) {
+        if (transition.pendingRemote) {
           const { rows: remainingRemote } = await client.query(
             `SELECT 1 FROM pending_remote_executions WHERE user_id=$1 AND search_id=$2
              AND status IN ('pending','reconciling','intervention') LIMIT 1`,

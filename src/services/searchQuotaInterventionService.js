@@ -30,7 +30,8 @@ async function listPendingSearchQuotaInterventions({ limit = 100 } = {}) {
   const safeLimit = Math.min(200, Math.max(1, Number(limit) || 100));
   const { rows } = await getPool().query(
     `SELECT i.id, i.hold_id, i.user_id, i.search_id, i.reason, i.created_at,
-            h.quota_type, h.requested_limit, h.units, h.status AS hold_status,
+            h.quota_type, h.period_start, h.period_end,
+            h.requested_limit, h.units, h.status AS hold_status,
             s.status AS search_status
      FROM search_quota_recovery_interventions i
      JOIN search_quota_holds h ON h.id = i.hold_id
@@ -88,19 +89,27 @@ async function resolveSearchQuotaIntervention({ id, actorUserId, input }) {
     }
     const { rows: activeRemote } = await client.query(
       `SELECT 1 FROM pending_remote_executions
-       WHERE user_id=$1 AND search_id=$2 AND status IN ('pending','reconciling','intervention') LIMIT 1`,
+       WHERE user_id=$1 AND (search_id=$2 OR search_id IS NULL)
+         AND status IN ('pending','reconciling','intervention') LIMIT 1`,
       [userId, searchId]
     );
     if (activeRemote.length) {
       throw interventionError('SEARCH_QUOTA_INTERVENTION_REMOTE_ACTIVE', 'Existe uma execução remota que deve ser reconciliada primeiro.');
     }
     const { rows: holdRows } = await client.query(
-      `SELECT user_id,search_id,quota_type,status FROM search_quota_holds WHERE id=$1 FOR UPDATE`,
+      `SELECT user_id,search_id,quota_type,period_start,period_end,status
+       FROM search_quota_holds WHERE id=$1 FOR UPDATE`,
       [intervention.hold_id]
     );
     if (!holdRows[0] || String(holdRows[0].user_id) !== String(userId)
       || String(holdRows[0].search_id) !== String(searchId)
-      || holdRows[0].quota_type !== 'free' || holdRows[0].status !== 'pending_remote') {
+      || !['free', 'pro'].includes(holdRows[0].quota_type)
+      || holdRows[0].status !== 'pending_remote'
+      || (holdRows[0].quota_type === 'free'
+        && (holdRows[0].period_start !== null || holdRows[0].period_end !== null))
+      || (holdRows[0].quota_type === 'pro'
+        && (!holdRows[0].period_start || !holdRows[0].period_end
+          || new Date(holdRows[0].period_end).getTime() <= new Date(holdRows[0].period_start).getTime()))) {
       throw interventionError('SEARCH_QUOTA_INTERVENTION_INVALID_HOLD', 'A reserva comercial já não está pendente de reconciliação.');
     }
 
