@@ -3,6 +3,7 @@ const assert = require('node:assert/strict');
 const {
   markPendingProvidersCancelled,
   mapProviderUiStatus,
+  providerOutcomeRequiresProtection,
 } = require('../src/services/searchService');
 
 describe('cancel provider consistency', () => {
@@ -52,5 +53,13 @@ describe('cancel provider consistency', () => {
     assert.equal(mapProviderUiStatus('ok'), 'completed');
     assert.equal(mapProviderUiStatus('empty'), 'no_results');
     assert.equal(mapProviderUiStatus('error', 'CANCELLED'), 'cancelled');
+  });
+
+  it('keeps paid provider reservations protected when cancellation has an unknown remote outcome', () => {
+    assert.equal(providerOutcomeRequiresProtection([{ code: 'dataforseo', status: 'empty' }]), true);
+    assert.equal(providerOutcomeRequiresProtection([{
+      code: 'dataforseo', status: 'failed', requestSent: false,
+      metrics: { apiCalls: 0, requestSent: false, pendingRemote: false },
+    }]), false);
   });
 });

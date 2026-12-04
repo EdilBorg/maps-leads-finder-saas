@@ -109,6 +109,11 @@ function initialProviderProgress(authProviders) {
   });
 }
 
+function providerOutcomeRequiresProtection(providers, commercialPendingRemote = false) {
+  return commercialPendingRemote || ['pending_remote', 'unknown']
+    .includes(searchQuotaService.classifyProviderState(providers));
+}
+
 async function updateProviderProgress(pool, searchId, userId, progress) {
   const code = progress && progress.code;
   if (!code) return;
@@ -967,9 +972,7 @@ async function cancelSearch(userId, searchId) {
       }));
       // Prefer in-memory providers if present (more complete reserve objects)
       const fromRun = run && Array.isArray(run.providers) ? run.providers : providers;
-      const remoteUncertain = storedProviders.some((p) => p && p.status === 'running')
-        || searchQuotaService.classifyProviderState(storedProviders) === 'pending_remote'
-        || commercialPendingRemote;
+      const remoteUncertain = providerOutcomeRequiresProtection(storedProviders, commercialPendingRemote);
       if (!remoteUncertain) {
         try {
           await quotaService.releaseAllReservations(userId, searchId, fromRun);
@@ -1440,4 +1443,5 @@ module.exports = {
   startHoldRenewal,
   updateProviderProgress,
   initialProviderProgress,
+  providerOutcomeRequiresProtection,
 };
