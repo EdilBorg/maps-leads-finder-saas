@@ -5,6 +5,7 @@ const planService = require('../services/planService');
 const subscriptionService = require('../services/subscriptionService');
 const providerUsageService = require('../services/providerUsageService');
 const tomtomInterventionService = require('../services/tomtomInterventionService');
+const searchQuotaInterventionService = require('../services/searchQuotaInterventionService');
 const { getPool } = require('../db/pool');
 const { isUuid } = require('../db/tenantLocks');
 
@@ -30,6 +31,35 @@ router.post('/tomtom/interventions/:id/resolve', requireCsrf, async (req, res, n
     if (err.code && err.code.startsWith('INTERVENTION_')) {
       const status = err.code === 'INTERVENTION_NOT_FOUND' ? 404
         : err.code === 'INTERVENTION_INVALID_STATE' || err.code === 'INTERVENTION_ALREADY_RESOLVED' ? 409 : 400;
+      return res.status(status).json({ ok: false, error: err.message, code: err.code });
+    }
+    next(err);
+  }
+});
+
+router.get('/search-quota/interventions', async (req, res, next) => {
+  try {
+    res.json({ ok: true, interventions: await searchQuotaInterventionService.listPendingSearchQuotaInterventions({ limit: req.query.limit }) });
+  } catch (err) { next(err); }
+});
+
+router.post('/search-quota/interventions/:id/resolve', requireCsrf, async (req, res, next) => {
+  try {
+    if (!isUuid(req.params.id)) return res.status(400).json({ ok: false, error: 'Intervenção inválida.' });
+    const result = await searchQuotaInterventionService.resolveSearchQuotaIntervention({
+      id: req.params.id,
+      actorUserId: req.session.userId,
+      input: req.body || {},
+    });
+    res.json(result);
+  } catch (err) {
+    if (err.code && err.code.startsWith('SEARCH_QUOTA_INTERVENTION_')) {
+      const status = err.code === 'SEARCH_QUOTA_INTERVENTION_NOT_FOUND' ? 404
+        : err.code === 'SEARCH_QUOTA_INTERVENTION_ALREADY_RESOLVED'
+          || err.code === 'SEARCH_QUOTA_INTERVENTION_INVALID_HOLD'
+          || err.code === 'SEARCH_QUOTA_INTERVENTION_SEARCH_ACTIVE'
+          || err.code === 'SEARCH_QUOTA_INTERVENTION_SEARCH_NOT_FOUND'
+          || err.code === 'SEARCH_QUOTA_INTERVENTION_REMOTE_ACTIVE' ? 409 : 400;
       return res.status(status).json({ ok: false, error: err.message, code: err.code });
     }
     next(err);

@@ -12,7 +12,6 @@ async function listPendingTomTomInterventions({ limit = 100 } = {}) {
             r.metadata, r.last_error, r.created_at, r.updated_at
      FROM pending_remote_executions r
      WHERE r.provider_code = 'tomtom' AND r.status = 'intervention'
-       AND r.external_run_id IS NULL
      ORDER BY r.created_at ASC LIMIT $1`, [safeLimit]
   );
   return rows;
@@ -55,7 +54,7 @@ async function resolveTomTomIntervention({ id, actorUserId, input }) {
     await client.query('BEGIN');
     const initial = await client.query(
       `SELECT user_id FROM pending_remote_executions
-       WHERE id = $1 AND provider_code = 'tomtom' AND external_run_id IS NULL`, [id]
+       WHERE id = $1 AND provider_code = 'tomtom'`, [id]
     );
     if (!initial.rows[0]) {
       const err = new Error('Intervenção TomTom não encontrada.'); err.code = 'INTERVENTION_NOT_FOUND'; throw err;
@@ -63,7 +62,7 @@ async function resolveTomTomIntervention({ id, actorUserId, input }) {
     await client.query(`SELECT id FROM users WHERE id = $1 FOR UPDATE`, [initial.rows[0].user_id]);
     const { rows } = await client.query(
       `SELECT * FROM pending_remote_executions
-       WHERE id = $1 AND provider_code = 'tomtom' AND external_run_id IS NULL FOR UPDATE`, [id]
+       WHERE id = $1 AND provider_code = 'tomtom' FOR UPDATE`, [id]
     );
     const row = rows[0];
     if (!row) { const err = new Error('Intervenção TomTom não encontrada.'); err.code = 'INTERVENTION_NOT_FOUND'; throw err; }

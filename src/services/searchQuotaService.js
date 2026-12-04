@@ -265,10 +265,33 @@ async function resolvePendingRemoteQuota(client, { userId, searchId, sent }) {
     : releaseSearchQuota(client, { userId, searchId, reason: 'reconciled_not_sent' });
 }
 
+async function persistOpenRecoveryIntervention(client, candidate) {
+  const { rows } = await client.query(
+    `INSERT INTO search_quota_recovery_interventions
+       (hold_id,user_id,search_id,status,reason)
+     VALUES ($1,$2,$3,'open','orphaned_free_quota_outcome_unknown')
+     ON CONFLICT (hold_id) DO NOTHING
+     RETURNING id`,
+    [candidate.hold_id, candidate.user_id, candidate.search_id]
+  );
+  if (rows[0]) return { id: rows[0].id, created: true };
+  const { rows: existing } = await client.query(
+    `SELECT id,status FROM search_quota_recovery_interventions WHERE hold_id=$1 FOR UPDATE`,
+    [candidate.hold_id]
+  );
+  if (!existing[0] || existing[0].status !== 'open') {
+    const err = new Error('Open Free quota recovery intervention could not be preserved.');
+    err.code = 'SEARCH_QUOTA_INTERVENTION_PERSIST_FAILED';
+    throw err;
+  }
+  return { id: existing[0].id, created: false };
+}
+
 async function recoverOrphanedSearchQuotaHolds({ limit = 100 } = {}) {
   const pool = getPool();
   const { rows } = await pool.query(
-    `SELECT h.user_id, h.search_id, h.user_id AS "userId", h.search_id AS "searchId", h.quota_type
+    `SELECT h.id AS hold_id, h.user_id, h.search_id,
+            h.user_id AS "userId", h.search_id AS "searchId", h.quota_type
      FROM search_quota_holds h
      WHERE (h.status = 'held' AND h.hold_expires_at <= NOW())
         OR (h.status = 'pending_remote' AND h.updated_at <= NOW() - INTERVAL '2 minutes'
@@ -279,7 +302,7 @@ async function recoverOrphanedSearchQuotaHolds({ limit = 100 } = {}) {
             ))
      ORDER BY COALESCE(h.hold_expires_at, h.updated_at) ASC LIMIT $1`, [limit]
   );
-  const result = { checked: rows.length, committed: 0, released: 0, held: 0, failed: 0 };
+  const result = { checked: rows.length, committed: 0, released: 0, held: 0, interventions: 0, failed: 0 };
   for (const candidate of rows) {
     const client = await pool.connect();
     try {
@@ -404,6 +427,17 @@ async function recoverOrphanedSearchQuotaHolds({ limit = 100 } = {}) {
         }
         transition = await markSearchQuotaPendingRemote(client, candidate);
         result.held += transition.pendingRemote ? 1 : 0;
+        if (candidate.quota_type === 'free' && transition.pendingRemote) {
+          const { rows: remainingRemote } = await client.query(
+            `SELECT 1 FROM pending_remote_executions WHERE user_id=$1 AND search_id=$2
+             AND status IN ('pending','reconciling','intervention') LIMIT 1`,
+            [candidate.user_id, candidate.search_id]
+          );
+          if (!remainingRemote.length) {
+            const intervention = await persistOpenRecoveryIntervention(client, candidate);
+            if (intervention.created) result.interventions += 1;
+          }
+        }
       } else if (state === 'sent') {
         transition = await commitSearchQuota(client, candidate);
         result.committed += transition.units ? 1 : 0;

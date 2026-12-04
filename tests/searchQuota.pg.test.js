@@ -72,6 +72,7 @@ describe('search quota PG integration', { skip: !RUN }, () => {
 
   after(async () => {
     if (!pool || !users.length) return;
+    await pool.query(`DELETE FROM search_quota_recovery_interventions WHERE search_id=ANY($1::uuid[])`, [searches]);
     await pool.query(`DELETE FROM tomtom_intervention_events WHERE actor_user_id=ANY($1::uuid[]) OR pending_remote_id IN (SELECT id FROM pending_remote_executions WHERE search_id=ANY($2::uuid[]))`, [users, searches]);
     await pool.query(`DELETE FROM pending_remote_executions WHERE search_id=ANY($1::uuid[])`, [searches]);
     await pool.query(`DELETE FROM provider_usage_events WHERE user_id=ANY($1::uuid[])`, [users]);
@@ -204,6 +205,122 @@ describe('search quota PG integration', { skip: !RUN }, () => {
     assert.equal(byId.get(uncertain), 'pending_remote');
     assert.equal(byId.get(notSent), 'released');
     assert.equal(byId.get(sent), 'committed');
+  });
+
+  it('creates one operational intervention for an uncertain orphaned Free hold without provider finance', async () => {
+    const userId = await makeUser();
+    const searchId = await makeSearch(userId);
+    assert.equal((await reserve(userId, searchId, 100)).quotaType, 'free');
+    await pool.query(
+      `UPDATE searches SET status='cancelled',providers_used='[]'::jsonb,filters='{}'::jsonb WHERE id=$1`,
+      [searchId]
+    );
+    await pool.query(
+      `UPDATE search_quota_holds SET status='pending_remote',hold_expires_at=NULL,
+         updated_at=NOW()-INTERVAL '10 minutes' WHERE search_id=$1`, [searchId]
+    );
+    const [first, retry] = await Promise.all([
+      quota.recoverOrphanedSearchQuotaHolds({ limit: 10000 }),
+      quota.recoverOrphanedSearchQuotaHolds({ limit: 10000 }),
+    ]);
+    assert.ok(first.held + retry.held >= 1);
+    const { rows: holds } = await pool.query(
+      `SELECT id,status,units FROM search_quota_holds WHERE user_id=$1 AND search_id=$2`, [userId, searchId]
+    );
+    assert.equal(holds[0].status, 'pending_remote');
+    const { rows: interventions } = await pool.query(
+      `SELECT id,status,reason FROM search_quota_recovery_interventions WHERE search_id=$1`, [searchId]
+    );
+    assert.equal(interventions.length, 1);
+    assert.equal(interventions[0].status, 'open');
+    const { rows: remote } = await pool.query(
+      `SELECT id FROM pending_remote_executions WHERE search_id=$1 AND status IN ('pending','reconciling','intervention')`, [searchId]
+    );
+    assert.equal(remote.length, 0);
+    const { rows: providerEvents } = await pool.query(
+      `SELECT id FROM provider_usage_events WHERE search_id=$1`, [searchId]
+    );
+    assert.equal(providerEvents.length, 0);
+    const { rows: providerUsageRows } = await pool.query(
+      `SELECT id FROM provider_usage WHERE user_id=$1`, [userId]
+    );
+    assert.equal(providerUsageRows.length, 0);
+    const adminService = require('../src/services/searchQuotaInterventionService');
+    const listed = await adminService.listPendingSearchQuotaInterventions({ limit: 100 });
+    assert.equal(listed.some((item) => String(item.id) === String(interventions[0].id)), true);
+  });
+
+  it('requires audited evidence to release an uncertain Free hold and makes admin resolution idempotent', async () => {
+    const userId = await makeUser();
+    const searchId = await makeSearch(userId);
+    await reserve(userId, searchId, 100);
+    await pool.query(`UPDATE searches SET status='cancelled',providers_used='[]'::jsonb WHERE id=$1`, [searchId]);
+    await pool.query(
+      `UPDATE search_quota_holds SET status='pending_remote',hold_expires_at=NULL,
+         updated_at=NOW()-INTERVAL '10 minutes' WHERE search_id=$1`, [searchId]
+    );
+    await quota.recoverOrphanedSearchQuotaHolds({ limit: 10000 });
+    const { rows } = await pool.query(
+      `SELECT id FROM search_quota_recovery_interventions WHERE search_id=$1`, [searchId]
+    );
+    const adminService = require('../src/services/searchQuotaInterventionService');
+    await assert.rejects(
+      adminService.resolveSearchQuotaIntervention({
+        id: rows[0].id, actorUserId: userId,
+        input: { action: 'confirm_not_sent', evidenceType: 'request_trace', evidence: 'too short' },
+      }),
+      { code: 'SEARCH_QUOTA_INTERVENTION_EVIDENCE_REQUIRED' }
+    );
+    const input = {
+      action: 'confirm_not_sent', evidenceType: 'request_trace',
+      evidence: 'Gateway trace proves no provider request was sent for this search.',
+    };
+    const first = await adminService.resolveSearchQuotaIntervention({ id: rows[0].id, actorUserId: userId, input });
+    const retry = await adminService.resolveSearchQuotaIntervention({ id: rows[0].id, actorUserId: userId, input });
+    assert.equal(first.replayed, false);
+    assert.equal(retry.replayed, true);
+    const { rows: holdRows } = await pool.query(`SELECT status FROM search_quota_holds WHERE search_id=$1`, [searchId]);
+    assert.equal(holdRows[0].status, 'released');
+    const { rows: auditRows } = await pool.query(
+      `SELECT status,resolution_action,evidence_type,evidence,actor_user_id,resolved_at
+       FROM search_quota_recovery_interventions WHERE id=$1`, [rows[0].id]
+    );
+    assert.equal(auditRows[0].status, 'resolved');
+    assert.equal(auditRows[0].resolution_action, 'confirm_not_sent');
+    assert.equal(auditRows[0].evidence_type, 'request_trace');
+    assert.equal(auditRows[0].evidence, input.evidence);
+    assert.equal(String(auditRows[0].actor_user_id), String(userId));
+    assert.ok(auditRows[0].resolved_at);
+  });
+
+  it('consumes an uncertain Free unit only after an audited sent decision', async () => {
+    const userId = await makeUser();
+    const searchId = await makeSearch(userId);
+    await reserve(userId, searchId, 400);
+    await pool.query(`UPDATE searches SET status='failed',providers_used='[]'::jsonb WHERE id=$1`, [searchId]);
+    await pool.query(
+      `UPDATE search_quota_holds SET status='pending_remote',hold_expires_at=NULL,
+         updated_at=NOW()-INTERVAL '10 minutes' WHERE search_id=$1`, [searchId]
+    );
+    await quota.recoverOrphanedSearchQuotaHolds({ limit: 10000 });
+    const { rows } = await pool.query(
+      `SELECT id FROM search_quota_recovery_interventions WHERE search_id=$1`, [searchId]
+    );
+    const adminService = require('../src/services/searchQuotaInterventionService');
+    const result = await adminService.resolveSearchQuotaIntervention({
+      id: rows[0].id, actorUserId: userId,
+      input: {
+        action: 'confirm_sent', evidenceType: 'provider_confirmation',
+        evidence: 'Provider audit confirms the paid search request was accepted.',
+      },
+    });
+    assert.equal(result.status, 'committed');
+    const { rows: holdRows } = await pool.query(`SELECT status,units FROM search_quota_holds WHERE search_id=$1`, [searchId]);
+    assert.equal(holdRows[0].status, 'committed');
+    assert.equal(Number(holdRows[0].units), 2);
+    const usage = await quota.getQuotaUsage(userId, 'free');
+    assert.equal(usage.used, 2);
+    assert.equal(usage.reserved, 0);
   });
 
   it('routes an uncertain DataForSEO send without an ID to intervention without inventing an ID', async () => {

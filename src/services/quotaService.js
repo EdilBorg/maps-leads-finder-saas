@@ -379,6 +379,21 @@ async function resolvePendingRemoteAfterCommit(userId, searchId, providerCode, a
        last_error = NULL
      WHERE user_id = $1 AND search_id = $2 AND provider_code = $3
        AND (status = 'pending' OR (provider_code = 'tomtom' AND status = 'intervention'))
+       AND (
+         provider_code <> 'tomtom'
+         OR (
+           metadata->>'financial_identity' IS DISTINCT FROM 'unverified'
+           AND metadata->>'global_identity' IS DISTINCT FROM 'unverified'
+           AND CASE
+             WHEN metadata->>'financial_identity' = 'not_applicable' THEN
+               period_start IS NULL AND reserved_results = 0
+               AND reserved_cost_micro_usd = 0 AND reserved_api_calls = 0
+             ELSE
+               period_start IS NOT NULL AND reserved_results IS NOT NULL
+               AND reserved_cost_micro_usd IS NOT NULL AND reserved_api_calls IS NOT NULL
+           END
+         )
+       )
        AND (lease_owner IS NULL OR lease_expires_at IS NULL OR lease_expires_at <= clock_timestamp())
      RETURNING id`,
     [
@@ -490,16 +505,15 @@ async function markPendingRemote(userId, searchId, providerCode, reservation, me
            ELSE pending_remote_executions.external_run_id
          END,
          status = CASE
-           WHEN pending_remote_executions.provider_code = 'tomtom'
-             AND (
-               pending_remote_executions.metadata->>'financial_identity' = 'unverified'
-               OR EXCLUDED.metadata->>'financial_identity' = 'unverified'
-             )
-             THEN 'intervention'
-           WHEN pending_remote_executions.provider_code = 'tomtom'
-             AND EXCLUDED.status = 'intervention'
-             AND pending_remote_executions.external_run_id IS NULL
-             THEN 'intervention'
+           WHEN pending_remote_executions.provider_code = 'tomtom' THEN
+             CASE
+               WHEN pending_remote_executions.metadata->>'financial_identity' = 'unverified'
+                 OR EXCLUDED.metadata->>'financial_identity' = 'unverified'
+                 OR pending_remote_executions.status = 'intervention'
+                 OR EXCLUDED.status = 'intervention'
+                 THEN 'intervention'
+               ELSE pending_remote_executions.status
+             END
            WHEN pending_remote_executions.status = 'intervention'
              AND EXCLUDED.external_run_id IS NOT NULL
              THEN 'pending'
@@ -507,10 +521,7 @@ async function markPendingRemote(userId, searchId, providerCode, reservation, me
          END,
          next_attempt_at = CASE
            WHEN pending_remote_executions.provider_code = 'tomtom'
-             AND (
-               pending_remote_executions.metadata->>'financial_identity' = 'unverified'
-               OR EXCLUDED.metadata->>'financial_identity' = 'unverified'
-             )
+             AND (pending_remote_executions.status = 'intervention' OR EXCLUDED.status = 'intervention')
              THEN pending_remote_executions.next_attempt_at
            WHEN EXCLUDED.status = 'intervention'
              AND pending_remote_executions.external_run_id IS NULL
@@ -522,11 +533,11 @@ async function markPendingRemote(userId, searchId, providerCode, reservation, me
          END,
          last_error = CASE
            WHEN pending_remote_executions.provider_code = 'tomtom'
-             AND (
-               pending_remote_executions.metadata->>'financial_identity' = 'unverified'
-               OR EXCLUDED.metadata->>'financial_identity' = 'unverified'
-             )
-             THEN COALESCE(pending_remote_executions.last_error, EXCLUDED.last_error)
+             AND pending_remote_executions.status = 'intervention'
+             THEN pending_remote_executions.last_error
+           WHEN pending_remote_executions.provider_code = 'tomtom'
+             AND EXCLUDED.status = 'intervention'
+             THEN 'tomtom_outcome_uncertain: manual evidence required'
            WHEN EXCLUDED.status = 'intervention'
              AND pending_remote_executions.external_run_id IS NULL
              THEN 'tomtom_outcome_uncertain: manual evidence required'
@@ -631,7 +642,7 @@ async function markTomTomRequestSent(userId, searchId) {
        metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object('requestSent', TRUE, 'request_started_at', clock_timestamp()),
        updated_at = clock_timestamp()
      WHERE user_id=$1 AND search_id=$2 AND provider_code='tomtom'
-       AND status IN ('pending','intervention') AND external_run_id IS NULL
+       AND status IN ('pending','intervention')
      RETURNING id`, [userId, searchId]
   );
   if (!rows.length) { const err = new Error('TomTom intent row is missing'); err.code = 'REMOTE_PERSIST_FAILED'; throw err; }
@@ -698,10 +709,10 @@ async function resolveTomTomNotSent({ userId, searchId, reservation, commercialH
          lease_owner=NULL,lease_expires_at=NULL,updated_at=clock_timestamp(),
          metadata=COALESCE(metadata,'{}'::jsonb) || $6::jsonb
        WHERE id=$1 AND status IN ('pending','intervention')`,
-      [pending.id, finance && finance.periodStart || null,
-        finance ? finance.reservedResults : null,
-        finance ? finance.reservedCostMicroUsd : null,
-        finance ? finance.reservedApiCalls : null,
+      [pending.id, finance ? finance.periodStart : null,
+        finance ? finance.reservedResults : 0,
+        finance ? finance.reservedCostMicroUsd : 0,
+        finance ? finance.reservedApiCalls : 0,
         JSON.stringify({ confirmedNotSent: true,
           financial_identity: finance ? 'verified' : 'not_applicable',
           global: global || { unlimited: true, reservedCalls: 0 },
@@ -720,7 +731,7 @@ async function resolveTomTomNotSent({ userId, searchId, reservation, commercialH
       await providerUsageService.releaseGlobalTomTomCalls(
         global.periodStart, global.reservedCalls,
         { idempotencyKey: reservation.trial
-          ? `gcommit-trial:${userId}:${searchId}:tomtom`
+          ? `grelease-trial:${userId}:${searchId}:tomtom`
           : `grelease:${userId}:${searchId}:tomtom`, searchId, userId, client }
       );
     }

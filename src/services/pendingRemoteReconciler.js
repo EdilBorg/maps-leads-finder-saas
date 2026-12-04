@@ -37,16 +37,16 @@ async function acquireBatch() {
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
-    // TomTom Discover has no task identifier or status endpoint. Once a
-    // request has remained pending beyond its bounded synchronous timeout,
-    // park it for an operator; never send it through remote polling/release.
+    // TomTom Discover has no task status endpoint. Once a request has
+    // remained pending beyond its bounded synchronous timeout, park it for
+    // an operator regardless of whether an external identifier was captured.
     await client.query(
       `UPDATE pending_remote_executions SET status = 'intervention',
          next_attempt_at = clock_timestamp(),
          last_error = COALESCE(last_error, 'tomtom_outcome_uncertain: manual evidence required'),
          metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object('intervention', TRUE, 'intervention_reason', 'tomtom_outcome_uncertain'),
          updated_at = clock_timestamp()
-       WHERE provider_code = 'tomtom' AND external_run_id IS NULL AND status = 'pending'
+       WHERE provider_code = 'tomtom' AND status = 'pending'
          AND created_at < clock_timestamp() - INTERVAL '2 minutes'`
     );
     const { rows } = await client.query(
