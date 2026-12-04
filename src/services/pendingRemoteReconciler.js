@@ -37,9 +37,22 @@ async function acquireBatch() {
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
+    // TomTom Discover has no task status endpoint. Once a request has
+    // remained pending beyond its bounded synchronous timeout, park it for
+    // an operator regardless of whether an external identifier was captured.
+    await client.query(
+      `UPDATE pending_remote_executions SET status = 'intervention',
+         next_attempt_at = clock_timestamp(),
+         last_error = COALESCE(last_error, 'tomtom_outcome_uncertain: manual evidence required'),
+         metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object('intervention', TRUE, 'intervention_reason', 'tomtom_outcome_uncertain'),
+         updated_at = clock_timestamp()
+       WHERE provider_code = 'tomtom' AND status = 'pending'
+         AND created_at < clock_timestamp() - INTERVAL '2 minutes'`
+    );
     const { rows } = await client.query(
       `SELECT id FROM pending_remote_executions
        WHERE status IN ('pending', 'reconciling')
+         AND provider_code <> 'tomtom'
          AND next_attempt_at <= NOW()
          AND attempts < $1
          AND (lease_expires_at IS NULL OR lease_expires_at < clock_timestamp())
@@ -112,11 +125,25 @@ async function scheduleRetry(row, errorMessage) {
   // Reservation stays held; workers never reclaim intervention rows.
   const terminal = attempts >= MAX_ATTEMPTS;
   const status = terminal ? 'intervention' : 'pending';
-  const updated = await getPool().query(
+  const client = await getPool().connect();
+  try {
+    await client.query('BEGIN');
+    const locked = await client.query(
+      `SELECT lease_expires_at FROM pending_remote_executions
+       WHERE id = $1 AND lease_owner = $2 AND status = 'reconciling'
+       FOR UPDATE`, [row.id, workerId]
+    );
+    // Re-check the lease after acquiring the row lock. A concurrent update
+    // can block this worker beyond lease expiry before UPDATE's predicate runs.
+    if (!locked.rows[0] || new Date(locked.rows[0].lease_expires_at).getTime() <= Date.now()) {
+      await client.query('ROLLBACK');
+      return false;
+    }
+    const updated = await client.query(
     `UPDATE pending_remote_executions SET
        status = $2,
        attempts = $3,
-       next_attempt_at = CASE WHEN $2 = 'intervention' THEN NOW() + INTERVAL '100 years' ELSE NOW() + ($4 || ' milliseconds')::interval END,
+       next_attempt_at = CASE WHEN $2 = 'intervention' THEN NOW() ELSE NOW() + ($4 || ' milliseconds')::interval END,
        last_error = $5,
        lease_owner = NULL,
        lease_expires_at = NULL,
@@ -142,6 +169,7 @@ async function scheduleRetry(row, errorMessage) {
   );
 
   if (!updated.rows.length) {
+    await client.query('ROLLBACK');
     return false;
   }
   if (terminal) {
@@ -152,6 +180,12 @@ async function scheduleRetry(row, errorMessage) {
       message: errorMessage,
     });
   }
+  await client.query('COMMIT');
+  return true;
+  } catch (err) {
+    try { await client.query('ROLLBACK'); } catch (_) {}
+    throw err;
+  } finally { client.release(); }
 }
 
 async function resolveSuccess(row, actual) {
@@ -188,8 +222,9 @@ async function resolveSuccess(row, actual) {
       );
       if (!searchResult.rows[0]) throw new Error('search not found for recovered DataForSEO task');
       const search = searchResult.rows[0];
-      if (search.status === 'cancelled') throw new Error('search cancelled; recovered results not delivered');
-
+      // A confirmed remote completion still consumes its commercial search unit
+      // after user cancellation, but cancelled results are never delivered.
+      if (search.status !== 'cancelled') {
       const recovered = actual.leads.map(searchEngine.normalizeLead).filter(Boolean);
       const existing = await client.query(
         `SELECT id, name, address, phone, email, website, rating, reviews_count,
@@ -253,15 +288,18 @@ async function resolveSuccess(row, actual) {
         `SELECT reserved_count, committed_count, status FROM lead_quota_holds WHERE search_id = $1 AND user_id = $2 FOR UPDATE`,
         [row.search_id, row.user_id]
       );
+      const hasSearchUnitQuota = Boolean(search.filters && search.filters.commercialQuotaHoldId);
       const paidSearch = search.filters && search.filters.quotaMode !== 'trial';
-      if (paidSearch && (!hold.rows[0] || !['held', 'committed'].includes(hold.rows[0].status))) {
+      // Legacy searches still use lead_quota_holds. New searches use the
+      // search-unit ledger and are capped by the original requested limit below.
+      if (!hasSearchUnitQuota && paidSearch && (!hold.rows[0] || !['held', 'committed'].includes(hold.rows[0].status))) {
         if (candidates.length) {
           const err = new Error('Paid search has no valid commercial lead quota hold');
           err.code = 'LEAD_QUOTA_MISSING_HOLD';
           throw err;
         }
       }
-      if (hold.rows[0] && hold.rows[0].status === 'committed') {
+      if (!hasSearchUnitQuota && hold.rows[0] && hold.rows[0].status === 'committed') {
         // A committed search can only replay its prior delivered count. It may
         // not acquire additional results after commercial consumption closed.
         const committedCount = Number(hold.rows[0].committed_count);
@@ -274,7 +312,7 @@ async function resolveSuccess(row, actual) {
           throw err;
         }
         candidates.splice(0);
-      } else if (hold.rows[0] && hold.rows[0].status === 'held') {
+      } else if (!hasSearchUnitQuota && hold.rows[0] && hold.rows[0].status === 'held') {
         if (existing.rows.length > Number(hold.rows[0].reserved_count)) {
           const err = new Error('Persisted search results already exceed the commercial lead reservation');
           err.code = 'LEAD_QUOTA_OVER_DELIVERY';
@@ -289,16 +327,16 @@ async function resolveSuccess(row, actual) {
       }
       const inserted = await bulkInsertSearchResults(client, { searchId: row.search_id, userId: row.user_id }, candidates);
       const delivered = existing.rows.length + inserted;
-      if (hold.rows[0] && hold.rows[0].status === 'held') {
+      if (!hasSearchUnitQuota && hold.rows[0] && hold.rows[0].status === 'held') {
         await leadQuotaService.commitLeadQuota(client, { userId: row.user_id, searchId: row.search_id, deliveredCount: delivered });
-      } else if (hold.rows[0] && hold.rows[0].status === 'committed') {
+      } else if (!hasSearchUnitQuota && hold.rows[0] && hold.rows[0].status === 'committed') {
         await leadQuotaService.commitLeadQuota(client, {
           userId: row.user_id,
           searchId: row.search_id,
           deliveredCount: hold.rows[0].committed_count,
         });
       }
-      if (hold.rows[0] && hold.rows[0].status === 'committed') {
+      if (!hasSearchUnitQuota && hold.rows[0] && hold.rows[0].status === 'committed') {
         // Replay validates and preserves the historical count; it never
         // rewrites commercial delivery state after quota has been committed.
         await client.query(
@@ -320,6 +358,7 @@ async function resolveSuccess(row, actual) {
           [row.search_id, delivered, row.user_id]
         );
       }
+      }
     }
 
     if (row.period_start && (row.reserved_results != null || row.reserved_cost_micro_usd != null)) {
@@ -338,6 +377,7 @@ async function resolveSuccess(row, actual) {
         reservedApiCalls: row.reserved_api_calls || 0,
         actualResults: actual.results || 0,
         actualApiCalls: actual.apiCalls || 0,
+        actualCostMicroUsd: actual.costMicroUsd != null ? String(actual.costMicroUsd) : null,
         includeFixedCost: !!row.include_fixed_cost,
         searchId: row.search_id,
         idempotencyKey,
@@ -371,6 +411,16 @@ async function resolveSuccess(row, actual) {
         workerId,
       ]
     );
+
+    // Commercial search units are consumed only after remote completion is confirmed.
+    if (row.search_id) {
+      const searchQuotaService = require('./searchQuotaService');
+      await searchQuotaService.resolvePendingRemoteQuota(client, {
+        userId: row.user_id,
+        searchId: row.search_id,
+        sent: true,
+      });
+    }
 
     if (!resolved.rows.length) {
       await client.query('ROLLBACK');
@@ -472,7 +522,9 @@ async function processRow(row) {
       const unit = row.unit_cost_micro_usd != null ? BigInt(String(row.unit_cost_micro_usd)) : 0n;
       const fixed = row.include_fixed_cost && row.fixed_execution_cost_micro_usd != null
         ? BigInt(String(row.fixed_execution_cost_micro_usd)) : 0n;
-      const cost = BigInt(leads.length) * unit + fixed;
+      const cost = got.task && got.task.cost != null
+        ? BigInt(Math.round(Number(got.task.cost) * 1_000_000))
+        : BigInt(leads.length) * unit + fixed;
       const apiCalls = Math.max(1, Number(row.reserved_api_calls) || 1);
       await resolveSuccess(row, {
         results: leads.length,

@@ -5,6 +5,7 @@ const path = require('path');
 
 describe('client quota view — unified plan usage', () => {
   const src = fs.readFileSync(path.join(__dirname, '../src/services/quotaService.js'), 'utf8');
+  const searchQuota = fs.readFileSync(path.join(__dirname, '../src/services/searchQuotaService.js'), 'utf8');
 
   it('aggregates total_after_filters for completed/partial searches', () => {
     assert.match(src, /SUM\(total_after_filters\)/);
@@ -18,9 +19,18 @@ describe('client quota view — unified plan usage', () => {
     assert.match(src, /duplicatesRemoved/);
   });
 
-  it('uses trial limit of 200 when no paid subscription', () => {
-    assert.match(src, /planLimit = TRIAL_MAX_LEADS/);
-    assert.match(src, /TRIAL_MAX_LEADS = 200/);
+  it('exposes commercial search units and keeps Free one-time', () => {
+    assert.match(src, /searchesUsed: searchQuota\.used/);
+    assert.match(src, /searchesAvailable: searchQuota\.remaining/);
+    assert.match(src, /renews: false/);
+    assert.match(searchQuota, /FREE_SEARCH_UNITS = 5/);
+    assert.match(searchQuota, /PRO_SEARCH_UNITS = 30/);
+  });
+
+  it('grants Free only to future user inserts and does not backfill legacy accounts', () => {
+    const migration = fs.readFileSync(path.join(__dirname, '../migrations/024_search_unit_quotas.sql'), 'utf8');
+    assert.match(migration, /ALTER COLUMN free_search_granted_at SET DEFAULT NOW\(\)/);
+    assert.doesNotMatch(migration, /UPDATE users\s+SET\s+free_search_granted_at/i);
   });
 });
 
@@ -45,8 +55,26 @@ describe('settings and plans UI', () => {
     const end = app.indexOf('\n  function init()', start + 10);
     const body = app.slice(start, end > 0 ? end : start + 8000);
     assert.doesNotMatch(body, /Apify|Bright Data|TomTom|providers\.apify/);
-    assert.match(body, /fmtUsd/);
-    assert.match(body, /Plano actual/);
+    assert.match(body, /fmtMoney/);
+    assert.match(body, /Plano/);
+    assert.match(body, /Pesquisas utilizadas/);
+    assert.match(body, /Próxima renovação/);
+    assert.match(body, /proPlan/);
+    assert.match(body, /fmtMoney\(proPlan && proPlan\.priceCents, proPlan && proPlan\.currency\)/);
+    assert.doesNotMatch(body, /USD 19\.99/);
+  });
+
+  it('uses catalogue price for checkout original and keeps converted quote separate', () => {
+    const start = app.indexOf('function openSubscribeModal()');
+    const end = app.indexOf('\n  async function handleBillingReturn()', start + 10);
+    const modal = app.slice(start, end > 0 ? end : start + 20000);
+    assert.match(modal, /formatPlanPrice\(pro\)/);
+    assert.match(modal, /checkout-price[^\n]*originalPlanPrice/);
+    assert.match(modal, /Original[\s\S]{0,120}originalPlanPrice/);
+    assert.doesNotMatch(modal, /\$19\.99/);
+    assert.match(modal, /formatMajor\(res\.data\.amountMajor, res\.data\.currency, digits\)/);
+    assert.match(modal, /id="checkout-amount"/);
+    assert.match(modal, /if \(!currency\) return '—'/);
   });
 
   it('formats USD prices with dollar sign', () => {

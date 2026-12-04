@@ -136,6 +136,7 @@ function okResult(results, metrics) {
       geocodeCalls: metrics.geocodeCalls != null ? Number(metrics.geocodeCalls) : 0,
       pendingRemote: Boolean(metrics.pendingRemote),
     };
+    if (metrics.costMicroUsd != null) out.metrics.costMicroUsd = Number(metrics.costMicroUsd);
     if (metrics.externalRunId != null) out.metrics.externalRunId = String(metrics.externalRunId);
     if (metrics.runId != null) out.metrics.runId = String(metrics.runId);
     if (metrics.snapshotId != null) out.metrics.snapshotId = String(metrics.snapshotId);

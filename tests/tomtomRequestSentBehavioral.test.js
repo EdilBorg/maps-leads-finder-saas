@@ -34,6 +34,20 @@ describe('TomTom requestSent behavioral', () => {
     assert.equal(result.requestSent, false, 'Should not mark as sent when cancelled before HTTP');
   });
 
+  it('does not send Discover when cancellation wins the pre-send quota callback', async () => {
+    let calls = 0;
+    globalThis.fetch = async () => { calls += 1; throw new Error('must not send'); };
+    const result = await tomtom.search(
+      { query: 'coffee', lat: -25.9, lng: 32.6, radius: 1000 },
+      {
+        onRemoteStarted: async () => { throw Object.assign(new Error('cancelled'), { code: 'CANCELLED' }); },
+      }
+    );
+    assert.equal(result.errorCode, 'CANCELLED');
+    assert.equal(result.requestSent, false);
+    assert.equal(calls, 0);
+  });
+
   it('cancel during HTTP fetch: preserves requestSent=true', async () => {
     globalThis.fetch = async (url, options) => {
       return new Promise((resolve, reject) => {
@@ -113,12 +127,7 @@ describe('TomTom requestSent behavioral', () => {
     assert.ok(result.metrics.apiCalls >= 1);
   });
 
-  it('timeout during fetch: conservative default requestSent=true', async () => {
-    // Use a very short timeout by setting env var
-    const originalTimeout = process.env.DEFAULT_TIMEOUT_MS;
-    // The provider uses DEFAULT_TIMEOUT_MS from baseProvider which is 25000ms
-    // We'll just verify the code path exists via filesystem check instead
-    
+  it('timeout classification follows whether fetch was invoked', async () => {
     const fs = require('fs');
     const content = fs.readFileSync(
       require.resolve('../src/services/providers/tomtomProvider.js'),
@@ -126,8 +135,8 @@ describe('TomTom requestSent behavioral', () => {
     );
     
     assert.ok(
-      content.includes("out.requestSent = requestSent || true;"),
-      'TIMEOUT handler must default requestSent to true for conservative counting'
+      content.includes('out.requestSent = requestSent;') && content.includes('out.pendingRemote = requestSent;'),
+      'TIMEOUT must be pending only after the fetch invocation boundary'
     );
   });
 
@@ -189,8 +198,8 @@ describe('TomTom requestSent behavioral', () => {
     );
     
     assert.ok(
-      content.includes("out.requestSent = requestSent || true;"),
-      'TIMEOUT must default to true conservatively'
+      content.includes('out.requestSent = requestSent;'),
+      'TIMEOUT must preserve explicit fetch invocation state'
     );
     
     assert.ok(

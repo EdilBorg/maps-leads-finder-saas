@@ -41,7 +41,7 @@ describe('releaseAllReservations concurrency PostgreSQL', { skip: !RUN }, () => 
 
   async function createSearch(userId) {
     const { rows } = await pool.query(
-      `INSERT INTO searches (user_id, status, query_text, filters)
+      `INSERT INTO searches (user_id, status, query, filters)
        VALUES ($1, 'running', 'concurrency test', '{}'::jsonb)
        RETURNING id`,
       [userId]

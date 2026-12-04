@@ -135,7 +135,7 @@ describe('pending remote lease PostgreSQL', { skip: !RUN }, () => {
 
       await waitForBlockedQuery(
         blockerPid,
-        '%UPDATE pending_remote_executions SET%'
+        '%SELECT lease_expires_at FROM pending_remote_executions%'
       );
 
       await new Promise(resolve => setTimeout(resolve, 1200));

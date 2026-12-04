@@ -42,6 +42,11 @@ function resolveSignal(second) {
   return undefined;
 }
 
+function resolveOnRemoteStarted(second) {
+  if (!second || typeof second !== 'object') return null;
+  return typeof second.onRemoteStarted === 'function' ? second.onRemoteStarted : null;
+}
+
 function isValidLatLng(lat, lng) {
   return (
     Number.isFinite(lat) &&
@@ -344,6 +349,7 @@ function buildDiscoverBody({ query, location, country, lat, lng, radius, maxResu
 async function search(criteria, signalOrOpts) {
   if (!isConfigured()) return notConfigured(CODE);
   const signal = resolveSignal(signalOrOpts);
+  const onRemoteStarted = resolveOnRemoteStarted(signalOrOpts);
   const key = apiKey();
   const query = String(criteria.query || '').trim();
   const location = String(criteria.location || '').trim();
@@ -396,10 +402,33 @@ async function search(criteria, signalOrOpts) {
       process.env.TOMTOM_DISCOVER_ATTRIBUTES ||
       'results(id,title,type,position,address,subtitles,contacts,poiTypes,distanceInMeters)';
 
+    if (onRemoteStarted) {
+      try {
+        await onRemoteStarted({ providerCode: CODE, beforeSend: true });
+      } catch (persistErr) {
+        const out = errorResult(persistErr && persistErr.code === 'CANCELLED' ? 'CANCELLED' : 'REMOTE_PERSIST_FAILED',
+          persistErr && persistErr.code === 'CANCELLED' ? 'TomTom search cancelled' : 'Failed to persist TomTom request state');
+        out.errorStage = 'persist';
+        out.requestSent = false;
+        out.cause = persistErr;
+        return out;
+      }
+    }
+
     const data = await withTimeout(
-      (sig) => {
+      async (sig) => {
+        if (sig && sig.aborted) {
+          if (onRemoteStarted) {
+            // The durable intent was recorded before entering this callback;
+            // the abort check proves Discover was never invoked.
+            await onRemoteStarted({ providerCode: CODE, requestNotSent: true });
+          }
+          const cancelled = new Error('TomTom search cancelled before Discover request');
+          cancelled.code = 'CANCELLED';
+          throw cancelled;
+        }
         requestSent = true;
-        return fetch(DISCOVER_URL, {
+        const request = fetch(DISCOVER_URL, {
           method: 'POST',
           headers: {
             'TomTom-Api-Key': key,
@@ -421,6 +450,19 @@ async function search(criteria, signalOrOpts) {
           }
           return res.json();
         });
+        if (onRemoteStarted) {
+          try {
+            await onRemoteStarted({ providerCode: CODE, requestSent: true });
+          } catch (persistErr) {
+            request.catch(() => {});
+            const err = new Error('TomTom request started but pending state could not be persisted');
+            err.code = 'REMOTE_PERSIST_FAILED';
+            err.cause = persistErr;
+            err.requestSent = true;
+            throw err;
+          }
+        }
+        return request;
       },
       Math.max(DEFAULT_TIMEOUT_MS, 30000),
       signal || CODE
@@ -452,12 +494,27 @@ async function search(criteria, signalOrOpts) {
     if (err && (err.code === 'CANCELLED' || err.name === 'AbortError')) {
       const out = errorResult('CANCELLED', 'TomTom search cancelled');
       out.requestSent = requestSent;
+      if (requestSent) {
+        out.pendingRemote = true;
+        out.metrics = { rawCount: 0, apiCalls: 1, geocodeCalls, requestSent: true, pendingRemote: true };
+      }
       return out;
     }
     if (err && err.code === 'PROVIDER_TIMEOUT') {
       const out = errorResult('TIMEOUT', err.message || 'TomTom timeout', { errorStage: 'search' });
-      out.requestSent = requestSent || true;
-      out.metrics = { rawCount: 0, apiCalls: 1, geocodeCalls };
+      out.requestSent = requestSent;
+      out.pendingRemote = requestSent;
+      out.metrics = {
+        rawCount: 0, apiCalls: requestSent ? 1 : 0, geocodeCalls,
+        requestSent, pendingRemote: requestSent,
+      };
+      return out;
+    }
+    if (err && err.code === 'REMOTE_PERSIST_FAILED') {
+      const out = errorResult('REMOTE_PERSIST_FAILED', err.message || 'Failed to persist TomTom request state', { errorStage: 'persist' });
+      out.requestSent = true;
+      out.pendingRemote = true;
+      out.metrics = { rawCount: 0, apiCalls: 1, geocodeCalls, requestSent: true, pendingRemote: true };
       return out;
     }
     const out = errorResult(err.code || 'PROVIDER_ERROR', err.message || 'tomtom failed', {

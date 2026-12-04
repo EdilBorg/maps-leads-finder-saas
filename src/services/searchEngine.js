@@ -13,8 +13,9 @@ const PROVIDER_CODES = Object.freeze(['dataforseo', 'tomtom']);
 /** All known codes including historical (diagnostics / recovery). */
 const ALL_PROVIDER_CODES = Object.freeze(['dataforseo', 'tomtom', 'apify', 'brightdata']);
 const ALLOWED_LIMITS = Object.freeze([100, 200, 300, 400, 500]);
+const DATAFORSEO_DEPTH = dataforseo.DATAFORSEO_DEPTH;
 /** Per-provider contribution cap for active path. */
-const PROVIDER_MAX = Object.freeze({ dataforseo: 500, tomtom: 100, apify: 500, brightdata: 200 });
+const PROVIDER_MAX = Object.freeze({ dataforseo: DATAFORSEO_DEPTH, tomtom: 100, apify: 500, brightdata: 200 });
 
 function normalizeLimit(value) {
   const n = parseInt(value, 10);
@@ -22,6 +23,7 @@ function normalizeLimit(value) {
 }
 
 function providerLimit(code, globalLimit) {
+  if (code === 'dataforseo') return DATAFORSEO_DEPTH;
   const max = PROVIDER_MAX[code] != null ? PROVIDER_MAX[code] : 100;
   const g = normalizeLimit(globalLimit);
   return Math.min(max, Math.max(g, 1));
@@ -416,7 +418,9 @@ const DEFAULT_PROVIDERS = {
 async function executeSearch(input, opts = {}) {
   const signal = opts.signal;
   const onProviderProgress = typeof opts.onProviderProgress === 'function' ? opts.onProviderProgress : null;
-  const globalLimit = normalizeLimit(input.limit);
+  const requestedLimit = normalizeLimit(input.limit);
+  const finalLimit = requestedLimit;
+  const dataForSeoDepth = DATAFORSEO_DEPTH;
   const baseCriteria = {
     query: String(input.query || '').trim(),
     location: String(input.location || '').trim(),
@@ -442,7 +446,7 @@ async function executeSearch(input, opts = {}) {
   if (!baseCriteria.location) { const err = new Error('Localização obrigatória.'); err.code = 'VALIDATION'; throw err; }
   if (signal && signal.aborted) {
     return { outcome: 'error', searchStatus: 'cancelled', _providers: [], durationMs: 0,
-      totals: { raw: 0, normalized: 0, afterDedup: 0, afterFilters: 0, returned: 0, limit: globalLimit }, results: [], cancelled: true };
+      totals: { raw: 0, normalized: 0, afterDedup: 0, afterFilters: 0, returned: 0, limit: finalLimit }, results: [], cancelled: true };
   }
   const registry = { ...DEFAULT_PROVIDERS, ...(input.providers || {}) };
   // Active allow-list: only dataforseo + tomtom for new searches.
@@ -506,7 +510,9 @@ async function executeSearch(input, opts = {}) {
     }
     const dfsCriteria = {
       ...baseCriteria,
-      limit: globalLimit, // depth matches requested limit
+      requestedLimit,
+      dataForSeoDepth,
+      limit: dataForSeoDepth,
       searchId: input.searchId || null,
     };
     if (Array.isArray(input.geoBlockedProviders) && input.geoBlockedProviders.includes('dataforseo')) {
@@ -523,6 +529,12 @@ async function executeSearch(input, opts = {}) {
           status: out.result.status,
           count: Array.isArray(out.result.results) ? out.result.results.length : 0,
           errorCode: out.result.errorCode || null,
+          metrics: out.result.metrics || null,
+          externalRunId: out.result.externalRunId || out.result.runId || out.result.snapshotId || null,
+          runId: out.result.runId || null,
+          snapshotId: out.result.snapshotId || null,
+          requestSent: out.result.requestSent,
+          pendingRemote: out.result.pendingRemote,
         });
       } catch (_) {}
     }
@@ -533,7 +545,7 @@ async function executeSearch(input, opts = {}) {
         outcome: 'error', searchStatus: 'cancelled',
         _providers: internalProviders.map((pr) => ({ ...pr, status: pr.status === 'running' ? 'cancelled' : pr.status })),
         durationMs: Date.now() - started,
-        totals: { raw: 0, normalized: 0, afterDedup: 0, afterFilters: 0, returned: 0, limit: globalLimit },
+        totals: { raw: 0, normalized: 0, afterDedup: 0, afterFilters: 0, returned: 0, limit: finalLimit },
         results: [], cancelled: true,
       };
     }
@@ -562,7 +574,7 @@ async function executeSearch(input, opts = {}) {
   }
 
   // ---- 2) TomTom complementary only if primary succeeded and still missing results ----
-  const missing = globalLimit - dataforseoUniqueCount;
+  const missing = finalLimit - dataforseoUniqueCount;
   const shouldCallTomTom =
     dataforseoOk &&
     missing > 0 &&
@@ -594,6 +606,12 @@ async function executeSearch(input, opts = {}) {
           status: out.result.status,
           count: Array.isArray(out.result.results) ? out.result.results.length : 0,
           errorCode: out.result.errorCode || null,
+          metrics: out.result.metrics || null,
+          externalRunId: out.result.externalRunId || out.result.runId || out.result.snapshotId || null,
+          runId: out.result.runId || null,
+          snapshotId: out.result.snapshotId || null,
+          requestSent: out.result.requestSent,
+          pendingRemote: out.result.pendingRemote,
         });
       } catch (_) {}
     }
@@ -620,7 +638,7 @@ async function executeSearch(input, opts = {}) {
       outcome: 'error', searchStatus: 'cancelled',
       _providers: internalProviders,
       durationMs: Date.now() - started,
-      totals: { raw: 0, normalized: 0, afterDedup: 0, afterFilters: 0, returned: 0, limit: globalLimit },
+      totals: { raw: 0, normalized: 0, afterDedup: 0, afterFilters: 0, returned: 0, limit: finalLimit },
       results: [], cancelled: true,
     };
   }
@@ -633,7 +651,7 @@ async function executeSearch(input, opts = {}) {
   }
   const afterDedup = deduplicate(normalized);
   const afterFilters = applyFilters(afterDedup, baseCriteria.filters);
-  const limited = afterFilters.slice(0, globalLimit);
+  const limited = afterFilters.slice(0, finalLimit);
   const statuses = internalProviders.map((p) => p.status);
   const classified = classifySearchOutcome(statuses, limited.length > 0);
 
@@ -648,7 +666,7 @@ async function executeSearch(input, opts = {}) {
       afterDedup: afterDedup.length,
       afterFilters: afterFilters.length,
       returned: limited.length,
-      limit: globalLimit,
+      limit: finalLimit,
       dataforseoUnique: dataforseoUniqueCount,
       tomtomCalled: shouldCallTomTom,
     },

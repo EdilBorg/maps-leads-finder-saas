@@ -42,25 +42,20 @@ async function recordFinancialReconcileFailure({
 }
 const {
   executeSearch,
+  PROVIDER_CODES,
   publicLead,
   clientMessageForOutcome,
   clientHintForOutcome,
-  normalizeLimit,
   leadIdentityKey,
 } = require('./searchEngine');
 const {
-  acquireFreeSearchHold,
-  bindHoldToSearch,
-  renewFreeSearchHold,
-  consumeFreeSearchHold,
-  releaseFreeSearchHold,
   lockUserForUpdate,
   recoverAbandonedSearches,
   FREE_SEARCH_HOLD_MINUTES,
   FREE_SEARCH_RENEW_INTERVAL_MS,
 } = require('./freeSearchHold');
 const quotaService = require('./quotaService');
-const leadQuotaService = require('./leadQuotaService');
+const searchQuotaService = require('./searchQuotaService');
 
 const RETENTION_DAYS = 30;
 
@@ -103,14 +98,48 @@ function markPendingProvidersCancelled(providers) {
   });
 }
 
+function initialProviderProgress(authProviders) {
+  const authorized = Array.isArray(authProviders) ? authProviders : [];
+  return PROVIDER_CODES.map((code) => {
+    const provider = authorized.find((item) => item && item.code === code);
+    if (!provider || !provider.allowed) {
+      return { code, status: 'skipped_quota', count: 0, reason: provider && provider.reason || null };
+    }
+    return { code, status: 'pending', count: 0 };
+  });
+}
+
+function providerOutcomeRequiresProtection(providers, commercialPendingRemote = false) {
+  return commercialPendingRemote || ['pending_remote', 'unknown']
+    .includes(searchQuotaService.classifyProviderState(providers));
+}
+
 async function updateProviderProgress(pool, searchId, userId, progress) {
   const code = progress && progress.code;
   if (!code) return;
   const uiStatus = mapProviderUiStatus(progress.status, progress.errorCode);
-  const count = typeof progress.count === 'number' ? progress.count : 0;
+  const count = Number.isFinite(progress.count) && progress.count >= 0 ? progress.count : 0;
   const entry = { code, status: uiStatus, count };
-  if (progress.errorCode) entry.errorCode = progress.errorCode;
-  if (progress.durationMs != null) entry.durationMs = progress.durationMs;
+  if (progress.errorCode) entry.errorCode = String(progress.errorCode).slice(0, 120);
+  if (Number.isFinite(progress.durationMs)) entry.durationMs = progress.durationMs;
+  const metrics = progress.metrics && typeof progress.metrics === 'object' ? progress.metrics : {};
+  const safeMetrics = {};
+  for (const key of ['rawCount', 'apiCalls', 'geocodeCalls', 'costMicroUsd']) {
+    if (Number.isFinite(metrics[key])) safeMetrics[key] = metrics[key];
+  }
+  for (const key of ['requestSent', 'pendingRemote']) {
+    if (typeof metrics[key] === 'boolean') safeMetrics[key] = metrics[key];
+  }
+  if (Object.keys(safeMetrics).length) entry.metrics = safeMetrics;
+  for (const key of ['requestSent', 'pendingRemote']) {
+    if (typeof progress[key] === 'boolean') entry[key] = progress[key];
+  }
+  for (const key of ['externalRunId', 'runId', 'snapshotId']) {
+    if (typeof progress[key] === 'string' || typeof progress[key] === 'number') {
+      const id = String(progress[key]).slice(0, 512);
+      if (id) entry[key] = id;
+    }
+  }
   try {
     await pool.query(
       `UPDATE searches
@@ -137,7 +166,7 @@ function startHoldRenewal(userId, holdToken, opts = {}) {
   let inFlight = false;
   const searchId = opts.searchId || null;
   const getPoolFn = opts.getPool || getPool;
-  const renewFn = opts.renewFn || renewFreeSearchHold;
+  const renewFn = opts.renewFn || searchQuotaService.renewSearchQuotaHold;
   const logFn = opts.log || ((msg, extra) => {
     console.error(`[hold-renewal] ${msg}`, extra ? JSON.stringify(extra) : '');
   });
@@ -183,18 +212,40 @@ function startHoldRenewal(userId, holdToken, opts = {}) {
   return () => { stopped = true; clearInterval(timer); };
 }
 
-async function markSearchFailed(pool, searchId, userId, summary) {
-  await pool.query(
-    `UPDATE searches SET status='failed', completed_at=NOW(), error_summary=$2
-     WHERE id=$1 AND user_id=$3 AND status IN ('running','failed')`,
-    [searchId, summary, userId]
-  );
+async function reconcileCancelledProviderReservations(ctx, engineResult) {
+  if (ctx.quotaMode !== 'paid' || !Array.isArray(ctx.quotaProviders)) return;
+  const byCode = new Map((engineResult && engineResult._providers || []).map((p) => [p.code, p]));
+  for (const reservation of ctx.quotaProviders) {
+    if (!reservation.allowed || !reservation.reserve) continue;
+    const provider = byCode.get(reservation.code);
+    try {
+      if (provider) {
+        const metrics = { ...(provider.metrics || {}) };
+        if (provider.requestSent != null) metrics.requestSent = provider.requestSent;
+        if (provider.pendingRemote != null) metrics.pendingRemote = provider.pendingRemote;
+        if (provider.externalRunId && !metrics.externalRunId) metrics.externalRunId = provider.externalRunId;
+        await quotaService.commitProviderMetrics(
+          ctx.userId, ctx.searchId, reservation.code, reservation.reserve, metrics
+        );
+      } else {
+        await quotaService.releaseAllReservations(ctx.userId, ctx.searchId, [reservation]);
+      }
+    } catch (err) {
+      console.error('[cancel-provider-reconcile]', ctx.searchId, reservation.code, err && err.message);
+      await recordFinancialReconcileFailure({
+        userId: ctx.userId, searchId: ctx.searchId,
+        context: 'cancel_provider_reconcile', error: err,
+      });
+    }
+  }
 }
 
 async function startSearch(opts) {
+  const limit = Number(opts.limit);
+  searchQuotaService.validateSearchLimit(limit);
+  searchQuotaService.calculateSearchUnits(limit);
   const pool = getPool();
   let searchId = null;
-  let holdToken = null;
   let auth = null;
 
   {
@@ -203,8 +254,6 @@ async function startSearch(opts) {
       await client.query('BEGIN');
       // Global lock order: users → searches (prevent concurrent over-reservation)
       await lockUserForUpdate(client, opts.userId);
-      const limit = normalizeLimit(opts.limit);
-
       // 1) Create search row first so every reservation is keyed by a real searchId
       const ins = await client.query(
         `INSERT INTO searches (
@@ -215,9 +264,8 @@ async function startSearch(opts) {
           opts.userId, opts.query, opts.location,
           JSON.stringify({ ...(opts.filters || {}), limit, quotaMode: 'pending' }),
           JSON.stringify([
-            { code: 'apify', status: 'pending', count: 0 },
+            { code: 'dataforseo', status: 'pending', count: 0 },
             { code: 'tomtom', status: 'pending', count: 0 },
-            { code: 'brightdata', status: 'pending', count: 0 },
           ]),
           String(RETENTION_DAYS),
         ]
@@ -244,22 +292,10 @@ async function startSearch(opts) {
         throw err;
       }
 
-      holdToken = auth.holdToken || null;
-      // Paid: auth.limit may be < 100 (partial remaining quota) — never bump via normalizeLimit
-      let finalLimit;
-      if (auth.mode === 'trial') {
-        finalLimit = Math.min(auth.limit != null ? Number(auth.limit) : limit, 200);
-      } else if (auth.limit != null) {
-        finalLimit = Math.max(1, Math.min(Number(auth.limit), 500));
-      } else {
-        finalLimit = limit;
-      }
+      const quotaHoldId = auth.quotaHoldId || null;
+      const finalLimit = auth.limit != null ? Number(auth.limit) : limit;
       const allowedCodes = (auth.providers || []).filter((p) => p.allowed).map((p) => p.code);
-      const providersInit = ['apify', 'tomtom', 'brightdata'].map((code) => {
-        const p = (auth.providers || []).find((x) => x.code === code);
-        if (p && !p.allowed) return { code, status: 'skipped_quota', count: 0, reason: p.reason || null };
-        return { code, status: 'pending', count: 0 };
-      });
+      const providersInit = initialProviderProgress(auth.providers);
 
       await client.query(
         `UPDATE searches SET filters=$2::jsonb, providers_used=$3::jsonb
@@ -269,9 +305,14 @@ async function startSearch(opts) {
           JSON.stringify({
             ...(opts.filters || {}),
             limit: finalLimit,
-            holdToken,
             quotaMode: auth.mode,
+            commercialQuotaType: auth.quotaType,
+            commercialQuotaUnits: auth.quotaUnits,
+            commercialQuotaHoldId: quotaHoldId,
             allowedProviders: allowedCodes,
+            globalTomTom: auth.globalTomTom
+              || ((auth.providers || []).find((p) => p.code === 'tomtom' && p.allowed)?.reserve?.global)
+              || null,
             reservations: (auth.providers || []).filter((p) => p.allowed && p.reserve).map((p) => ({
               code: p.code, reserve: p.reserve,
             })),
@@ -281,36 +322,23 @@ async function startSearch(opts) {
         ]
       );
 
-      if (auth.mode === 'trial' && holdToken) {
-        const bound = await bindHoldToSearch(client, opts.userId, holdToken, searchId);
-        if (!bound) {
-          await client.query('ROLLBACK');
-          try { await releaseFreeSearchHold(client, opts.userId, holdToken); } catch (_) {}
-          const err = new Error('Não foi possível associar a reserva à pesquisa. Tenta novamente.');
-          err.code = 'HOLD_BIND_FAILED';
-          throw err;
-        }
-      }
-
       await client.query('COMMIT');
       // Extract globalTomTom for trial mode - this is needed for global quota commit
       const globalTomTomReserve = auth.globalTomTom || null;
     } catch (err) {
       try { await client.query('ROLLBACK'); } catch (_) {}
-      if (holdToken && err.code !== 'QUOTA' && err.code !== 'HOLD_BIND_FAILED') {
-        try { await releaseFreeSearchHold(client, opts.userId, holdToken); } catch (_) {}
+      if (auth && auth.quotaHoldId && searchId) {
+        try {
+          await searchQuotaService.releaseSearchQuota(client, {
+            userId: opts.userId, searchId, reason: 'start_search_failed_before_provider',
+          });
+        } catch (_) {}
       }
       if (auth && auth.mode === 'paid' && searchId) {
         try {
           await quotaService.releaseAllReservations(opts.userId, searchId, auth.providers || []);
         } catch (e) {
           console.error('[start-provider-quota-release]', searchId, e && e.message);
-        }
-        const lr = await leadQuotaService.releaseLeadQuotaSafe({
-          userId: opts.userId, searchId, reason: 'start_search_abort',
-        });
-        if (!lr.ok) {
-          console.error('[lead-quota-still-held]', searchId, 'start_search_abort');
         }
       }
       client.release();
@@ -321,22 +349,15 @@ async function startSearch(opts) {
 
   const controller = new AbortController();
   const runEntry = {
-    controller, userId: opts.userId, holdToken,
+    controller, userId: opts.userId, quotaHoldId: auth.quotaHoldId || null,
     quotaMode: auth.mode, providers: auth.providers || [],
     engineResult: null,
-    leadQuotaReserved: auth.leadHold && auth.leadHold.reserved != null
-      ? auth.leadHold.reserved
-      : (auth.limit != null ? auth.limit : null),
     globalTomTomReserve: auth.globalTomTom || null,
   };
   activeRuns.set(String(searchId), runEntry);
 
   const allowedProviders = (auth.providers || []).filter((p) => p.allowed).map((p) => p.code);
-  const effectiveLimit = auth.mode === 'trial'
-    ? Math.min(normalizeLimit(opts.limit), 200)
-    : (auth.limit != null
-        ? Math.max(1, Math.min(Number(auth.limit) || normalizeLimit(opts.limit), 500))
-        : normalizeLimit(opts.limit));
+  const effectiveLimit = auth.limit != null ? Number(auth.limit) : limit;
 
   setImmediate(() => {
     runSearchJob({
@@ -346,15 +367,12 @@ async function startSearch(opts) {
       location: opts.location,
       filters: opts.filters,
       limit: effectiveLimit,
-      holdToken,
+      quotaHoldId: auth.quotaHoldId || null,
       controller,
       executeSearchFn: opts.executeSearchFn,
       quotaMode: auth.mode,
       quotaProviders: auth.providers || [],
       allowedProviders,
-      leadQuotaReserved: auth.leadHold && auth.leadHold.reserved != null
-        ? auth.leadHold.reserved
-        : (auth.limit != null ? auth.limit : null),
       globalTomTomReserve: auth.globalTomTom || null,
       _activeRun: runEntry,
     }).catch((err) => {
@@ -368,7 +386,7 @@ async function startSearch(opts) {
 
 async function runSearchJob(ctx) {
   const pool = getPool();
-  const stopRenewal = startHoldRenewal(ctx.userId, ctx.holdToken, { searchId: ctx.searchId });
+  const stopRenewal = startHoldRenewal(ctx.userId, ctx.quotaHoldId, { searchId: ctx.searchId });
   let engineResult;
   try {
     const runEngine = ctx.executeSearchFn || executeSearch;
@@ -400,6 +418,69 @@ async function runSearchJob(ctx) {
         onRemoteStarted: async (info) => {
           const code = info && info.providerCode;
           const reservation = (ctx.quotaProviders || []).find((p) => p.code === code && p.allowed && p.reserve);
+          if (code === 'tomtom') {
+            const isTrial = ctx.quotaMode === 'trial' || !reservation || !reservation.reserve;
+            const tomtomReservation = isTrial
+              ? {
+                  periodStart: null,
+                  reservedResults: 0, reservedCostMicroUsd: 0, reservedApiCalls: 0,
+                  global: ctx.globalTomTomReserve || null, trial: true,
+                }
+              : reservation.reserve;
+            if (info.beforeSend) {
+              await quotaService.persistTomTomIntent({
+                userId: ctx.userId, searchId: ctx.searchId, reservation: tomtomReservation,
+                commercialHold: !!ctx.quotaHoldId,
+              });
+              return;
+            }
+            if (info.requestSent) {
+              await quotaService.markTomTomRequestSent(ctx.userId, ctx.searchId);
+              return;
+            }
+            if (info.requestNotSent) {
+              await quotaService.resolveTomTomNotSent({
+                userId: ctx.userId, searchId: ctx.searchId, reservation: tomtomReservation,
+                commercialHold: !!ctx.quotaHoldId,
+              });
+              return;
+            }
+          }
+          if (ctx.quotaHoldId) {
+            const commercialClient = await pool.connect();
+            try {
+              await commercialClient.query('BEGIN');
+              await lockUserForUpdate(commercialClient, ctx.userId);
+              if (info && info.beforeSend) {
+                const searchState = await commercialClient.query(
+                  `SELECT status FROM searches WHERE id = $1 AND user_id = $2 FOR UPDATE`,
+                  [ctx.searchId, ctx.userId]
+                );
+                if (!searchState.rows[0] || searchState.rows[0].status !== 'running') {
+                  const cancelled = new Error('Search cancelled before external request');
+                  cancelled.code = 'CANCELLED';
+                  throw cancelled;
+                }
+              }
+              const commercialPending = await searchQuotaService.markSearchQuotaPendingRemote(commercialClient, {
+                userId: ctx.userId, searchId: ctx.searchId,
+              });
+              if (commercialPending.skipped) {
+                const lost = new Error('Commercial search quota hold is no longer active');
+                lost.code = info && info.beforeSend ? 'CANCELLED' : 'SEARCH_QUOTA_HOLD_LOST';
+                throw lost;
+              }
+              await commercialClient.query('COMMIT');
+            } catch (commercialErr) {
+              try { await commercialClient.query('ROLLBACK'); } catch (_) {}
+              throw commercialErr;
+            } finally {
+              commercialClient.release();
+            }
+          }
+          // Providers call this once immediately before sending, then (for
+          // asynchronous providers) again after receiving a remote task id.
+          if (info && info.beforeSend) return;
           if (!reservation || !reservation.reserve) {
             // Trial path: still track remote id for operational recovery without paid reservation
             if (ctx.quotaMode === 'trial' && (code === 'apify' || code === 'brightdata' || code === 'dataforseo')) {
@@ -449,8 +530,8 @@ async function runSearchJob(ctx) {
               err.code = 'REMOTE_PERSIST_FAILED';
               throw err;
             }
-            // Bright Data: no remote abort — keep reservation protected by pending row failure signal
-            const err = new Error('Failed to persist Bright Data snapshot id: ' + (e && e.message));
+            // Bright Data has no remote abort; keep its reservation protected.
+            const err = new Error('Failed to persist ' + code + ' remote state: ' + (e && e.message));
             err.code = 'REMOTE_PERSIST_FAILED';
             throw err;
           }
@@ -471,14 +552,10 @@ async function runSearchJob(ctx) {
         [ctx.searchId, ctx.userId]
       );
       if (st.rows[0] && st.rows[0].status === 'cancelled') {
-        await releaseFreeSearchHold(client, ctx.userId, ctx.holdToken);
-        // Must release commercial Pro hold before return (was skipped by early return).
-        if (ctx.quotaMode === 'paid') {
-          await leadQuotaService.releaseLeadQuota(client, {
-            userId: ctx.userId,
-            searchId: ctx.searchId,
-          });
-        }
+        await searchQuotaService.settleSearchQuota(client, {
+          userId: ctx.userId, searchId: ctx.searchId,
+          providers: engineResult && engineResult._providers || [], reason: 'cancelled_before_send',
+        });
         // Reconcile global TomTom quota before returning, if we have engine results.
         // When engineResult is null/undefined, the request may still be in-flight;
         // defer reconciliation to the post-catch path below.
@@ -497,29 +574,21 @@ async function runSearchJob(ctx) {
           }
         }
         await client.query('COMMIT');
+        await reconcileCancelledProviderReservations(ctx, engineResult);
         return;
       }
       await client.query(
         `UPDATE searches SET status='failed', completed_at=NOW(), error_summary=$2 WHERE id=$1 AND user_id=$3 AND status='running'`,
         [ctx.searchId, err.message || 'engine error', ctx.userId]
       );
-      if (ctx.holdToken) await releaseFreeSearchHold(client, ctx.userId, ctx.holdToken);
-      if (ctx.quotaMode === 'paid') {
-        await leadQuotaService.releaseLeadQuota(client, {
-          userId: ctx.userId,
-          searchId: ctx.searchId,
-        });
-      }
+      await searchQuotaService.settleSearchQuota(client, {
+        userId: ctx.userId, searchId: ctx.searchId,
+        providers: engineResult && engineResult._providers || [], reason: 'engine_failed_before_send',
+      });
       await client.query('COMMIT');
     } catch (e2) {
       try { await client.query('ROLLBACK'); } catch (_) {}
       // Best-effort outside TX if inner path failed mid-way
-      if (ctx.quotaMode === 'paid') {
-        const lr = await leadQuotaService.releaseLeadQuotaSafe({
-          userId: ctx.userId, searchId: ctx.searchId, reason: 'engine_error_tx_failed',
-        });
-        if (!lr.ok) console.error('[lead-quota-still-held]', ctx.searchId, 'engine_error_tx_failed');
-      }
     } finally {
       client.release();
     }
@@ -532,14 +601,6 @@ async function runSearchJob(ctx) {
           userId: ctx.userId, searchId: ctx.searchId,
           context: 'engine_error', error: e,
         });
-      }
-      const lr = await leadQuotaService.releaseLeadQuotaSafe({
-        userId: ctx.userId,
-        searchId: ctx.searchId,
-        reason: 'engine_error',
-      });
-      if (!lr.ok) {
-        console.error('[lead-quota-still-held]', ctx.searchId, 'engine_error');
       }
     } else if (ctx.quotaMode === 'trial' && ctx.globalTomTomReserve && ctx.globalTomTomReserve.periodStart) {
       // Trial mode: still commit global TomTom quota if request was sent (even on error)
@@ -593,11 +654,12 @@ async function runSearchJob(ctx) {
           console.error('[tomtom-trial-commit-error]', ctx.searchId, tte && tte.message);
         }
       }
-      await releaseFreeSearchHold(client, ctx.userId, ctx.holdToken);
-      if (ctx.quotaMode === 'paid') {
-        await leadQuotaService.releaseLeadQuota(client, { userId: ctx.userId, searchId: ctx.searchId });
-      }
+      await searchQuotaService.settleSearchQuota(client, {
+        userId: ctx.userId, searchId: ctx.searchId,
+        providers: engineResult && engineResult._providers || [], reason: 'cancelled_before_send',
+      });
       await client.query('COMMIT');
+      await reconcileCancelledProviderReservations(ctx, engineResult);
       activeRuns.delete(String(ctx.searchId));
       return;
     }
@@ -622,10 +684,10 @@ async function runSearchJob(ctx) {
          WHERE id=$1 AND user_id=$3 AND status='running'`,
         [ctx.searchId, 'cancelled_by_user', ctx.userId]
       );
-      await releaseFreeSearchHold(client, ctx.userId, ctx.holdToken);
-      if (ctx.quotaMode === 'paid') {
-        await leadQuotaService.releaseLeadQuota(client, { userId: ctx.userId, searchId: ctx.searchId });
-      }
+      await searchQuotaService.settleSearchQuota(client, {
+        userId: ctx.userId, searchId: ctx.searchId,
+        providers: engineResult._providers || [], reason: 'cancelled_before_send',
+      });
       // Commit global TomTom quota for trial mode even on engine-cancelled paths
       if (ctx.quotaMode === 'trial' && ctx.globalTomTomReserve && ctx.globalTomTomReserve.periodStart) {
         const metricsByProvider = {};
@@ -644,6 +706,7 @@ async function runSearchJob(ctx) {
         }
       }
       await client.query('COMMIT');
+      await reconcileCancelledProviderReservations(ctx, engineResult);
       activeRuns.delete(String(ctx.searchId));
       return;
     }
@@ -665,13 +728,6 @@ async function runSearchJob(ctx) {
 
     const RESULT_INSERT_BATCH = 100;
     let leadsToPersist = Array.isArray(engineResult.results) ? engineResult.results.slice() : [];
-    // Never persist more leads than commercially reserved for this search
-    if (ctx.quotaMode === 'paid' && ctx.leadQuotaReserved != null) {
-      const maxAllowed = Math.max(0, Number(ctx.leadQuotaReserved) || 0);
-      if (leadsToPersist.length > maxAllowed) {
-        leadsToPersist = leadsToPersist.slice(0, maxAllowed);
-      }
-    }
     let insertedCount = 0;
     for (let i = 0; i < leadsToPersist.length; i += RESULT_INSERT_BATCH) {
       const batch = leadsToPersist.slice(i, i + RESULT_INSERT_BATCH);
@@ -725,38 +781,10 @@ async function runSearchJob(ctx) {
       );
     }
 
-    const needConsume =
-      insertedCount > 0 &&
-      (engineResult.outcome === 'results' || engineResult.searchStatus === 'partial');
-
-    if (ctx.quotaMode === 'trial' && ctx.holdToken) {
-      if (needConsume) {
-        const consumed = await consumeFreeSearchHold(client, ctx.userId, ctx.holdToken);
-        if (!consumed) {
-          await client.query('ROLLBACK');
-          await markSearchFailed(pool, ctx.searchId, ctx.userId, 'hold_lost');
-          activeRuns.delete(String(ctx.searchId));
-          return;
-        }
-      } else {
-        await releaseFreeSearchHold(client, ctx.userId, ctx.holdToken);
-      }
-    }
-
-    if (ctx.quotaMode === 'paid') {
-      if (needConsume) {
-        await leadQuotaService.commitLeadQuota(client, {
-          userId: ctx.userId,
-          searchId: ctx.searchId,
-          deliveredCount: insertedCount,
-        });
-      } else {
-        await leadQuotaService.releaseLeadQuota(client, {
-          userId: ctx.userId,
-          searchId: ctx.searchId,
-        });
-      }
-    }
+    await searchQuotaService.settleSearchQuota(client, {
+      userId: ctx.userId, searchId: ctx.searchId,
+      providers: engineResult._providers || [], reason: 'providers_not_sent',
+    });
 
     await client.query('COMMIT');
 
@@ -847,20 +875,21 @@ async function runSearchJob(ctx) {
   } catch (err) {
     try { await client.query('ROLLBACK'); } catch (_) {}
     try {
-      await releaseFreeSearchHold(client, ctx.userId, ctx.holdToken);
-      await markSearchFailed(pool, ctx.searchId, ctx.userId, 'persist_failure');
-    } catch (e2) {
-      console.error('[persist-failure-cleanup]', ctx.searchId, e2 && e2.message);
-    }
-    if (ctx.quotaMode === 'paid') {
-      const lr = await leadQuotaService.releaseLeadQuotaSafe({
-        userId: ctx.userId,
-        searchId: ctx.searchId,
-        reason: 'persist_failure',
+      await client.query('BEGIN');
+      await lockUserForUpdate(client, ctx.userId);
+      await client.query(
+        `UPDATE searches SET status='failed', completed_at=NOW(), error_summary='persist_failure'
+         WHERE id=$1 AND user_id=$2 AND status IN ('running','failed')`,
+        [ctx.searchId, ctx.userId]
+      );
+      await searchQuotaService.settleSearchQuota(client, {
+        userId: ctx.userId, searchId: ctx.searchId,
+        providers: engineResult && engineResult._providers || [], reason: 'persist_failure_before_send',
       });
-      if (!lr.ok) {
-        console.error('[lead-quota-still-held]', ctx.searchId, 'persist_failure');
-      }
+      await client.query('COMMIT');
+    } catch (e2) {
+      try { await client.query('ROLLBACK'); } catch (_) {}
+      console.error('[persist-failure-cleanup]', ctx.searchId, e2 && e2.message);
     }
   } finally {
     client.release();
@@ -880,7 +909,7 @@ async function cancelSearch(userId, searchId) {
     await client.query('BEGIN');
     await lockUserForUpdate(client, userId);
     const st = await client.query(
-      `SELECT id, status, filters FROM searches WHERE id=$1 AND user_id=$2 FOR UPDATE`,
+      `SELECT id, status, filters, providers_used FROM searches WHERE id=$1 AND user_id=$2 FOR UPDATE`,
       [searchId, userId]
     );
     if (!st.rows[0]) {
@@ -892,6 +921,12 @@ async function cancelSearch(userId, searchId) {
       await client.query('ROLLBACK');
       return { ok: false, reason: 'not_running', status };
     }
+    let storedProviders = st.rows[0].providers_used;
+    if (typeof storedProviders === 'string') {
+      try { storedProviders = JSON.parse(storedProviders); } catch (_) { storedProviders = []; }
+    }
+    if (!Array.isArray(storedProviders)) storedProviders = [];
+    const hasLocalRun = Boolean(run && run.userId === userId);
     await client.query(
       `UPDATE searches SET
          status='cancelled',
@@ -912,16 +947,23 @@ async function cancelSearch(userId, searchId) {
       [searchId, userId]
     );
     const filters = st.rows[0].filters || {};
-    const holdToken = filters.holdToken || (run && run.holdToken) || null;
-    if (holdToken) {
-      try { await releaseFreeSearchHold(client, userId, holdToken); } catch (_) {}
+    let commercialPendingRemote = false;
+    if (!hasLocalRun) {
+      await searchQuotaService.deferCancelledSearchQuota(client, {
+        userId, searchId,
+        providers: run && run.engineResult && run.engineResult._providers || storedProviders,
+      });
     }
+    const quotaHold = await client.query(
+      `SELECT status FROM search_quota_holds WHERE user_id = $1 AND search_id = $2`,
+      [userId, searchId]
+    );
+    commercialPendingRemote = quotaHold.rows[0] && quotaHold.rows[0].status === 'pending_remote';
     await client.query('COMMIT');
-    activeRuns.delete(String(searchId));
 
     // Paid path: release or protect reservations after DB commit (no open TX during this)
     const quotaMode = filters.quotaMode || (run && run.quotaMode) || null;
-    if (quotaMode === 'paid') {
+    if (quotaMode === 'paid' && !hasLocalRun) {
       const reservations = Array.isArray(filters.reservations) ? filters.reservations : [];
       const providers = reservations.map((r) => ({
         code: r.code,
@@ -930,20 +972,17 @@ async function cancelSearch(userId, searchId) {
       }));
       // Prefer in-memory providers if present (more complete reserve objects)
       const fromRun = run && Array.isArray(run.providers) ? run.providers : providers;
-      try {
-        await quotaService.releaseAllReservations(userId, searchId, fromRun);
-      } catch (e) {
-        console.error('[cancel-quota-release]', searchId, e && e.message);
-        await recordFinancialReconcileFailure({
-          client, userId, searchId,
-          context: 'cancel_search', error: e,
-        });
-      }
-      const lr = await leadQuotaService.releaseLeadQuotaSafe({
-        userId, searchId, reason: 'cancel_search',
-      });
-      if (!lr.ok) {
-        console.error('[lead-quota-still-held]', searchId, 'cancel_search');
+      const remoteUncertain = providerOutcomeRequiresProtection(storedProviders, commercialPendingRemote);
+      if (!remoteUncertain) {
+        try {
+          await quotaService.releaseAllReservations(userId, searchId, fromRun);
+        } catch (e) {
+          console.error('[cancel-quota-release]', searchId, e && e.message);
+          await recordFinancialReconcileFailure({
+            client, userId, searchId,
+            context: 'cancel_search', error: e,
+          });
+        }
       }
     } else if (quotaMode === 'trial') {
       // Trial mode: commit global TomTom quota if request was sent
@@ -1007,7 +1046,11 @@ async function getSearchStatus(userId, searchId) {
       afterFilters: s.total_after_filters,
       limit: s.filters && s.filters.limit != null ? s.filters.limit : null,
     },
-    errorSummary: s.error_summary,
+    errorSummary: s.error_summary
+      ? (s.status === 'cancelled'
+        ? 'Pesquisa cancelada pelo utilizador.'
+        : 'Não foi possível concluir a pesquisa. Tenta novamente mais tarde.')
+      : null,
     createdAt: s.created_at,
     startedAt: s.started_at,
     completedAt: s.completed_at,
@@ -1023,6 +1066,10 @@ const SAFE_PROVIDER_STATUSES = new Set([
   'completed', 'no_results', 'failed', 'skipped_quota', 'skipped_sufficient',
   'skipped_primary_failed', 'skipped',
 ]);
+const SAFE_SEARCH_STATUSES = new Set([
+  'queued', 'pending', 'running', 'completed', 'partial', 'failed', 'cancelled', 'error',
+]);
+const SAFE_PROVIDER_STAGES = new Set(['auth', 'fetch', 'geocode', 'persist', 'poll', 'search']);
 
 function safeCount(value) {
   if (value == null || value === '') return null;
@@ -1067,7 +1114,7 @@ function safeProviderDiagnostic(provider) {
   if (Number.isInteger(Number(provider && provider.httpStatus)) && Number(provider.httpStatus) >= 100 && Number(provider.httpStatus) <= 599) {
     diagnostic.httpStatus = Number(provider.httpStatus);
   }
-  if (provider && typeof provider.errorStage === 'string' && /^[a-z_]{1,32}$/i.test(provider.errorStage)) {
+  if (provider && SAFE_PROVIDER_STAGES.has(provider.errorStage)) {
     diagnostic.errorStage = provider.errorStage;
   }
   const apiCalls = safeCount(metrics.apiCalls);
@@ -1082,7 +1129,7 @@ function buildSearchDiagnostics(row) {
   const stored = safeCount(row.total_after_filters);
   return {
     searchId: row.id,
-    status: row.status,
+    status: SAFE_SEARCH_STATUSES.has(row.status) ? row.status : 'unknown',
     providers: providers.map(safeProviderDiagnostic),
     totals: {
       received: safeCount(row.total_raw),
@@ -1498,4 +1545,6 @@ module.exports = {
   mapProviderUiStatus,
   startHoldRenewal,
   updateProviderProgress,
+  initialProviderProgress,
+  providerOutcomeRequiresProtection,
 };

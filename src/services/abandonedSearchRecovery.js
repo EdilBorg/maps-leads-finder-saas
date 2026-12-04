@@ -9,6 +9,7 @@ const {
   FREE_SEARCH_HOLD_MINUTES,
 } = require('./freeSearchHold');
 const leadQuotaService = require('./leadQuotaService');
+const searchQuotaService = require('./searchQuotaService');
 
 function defaultGetPool() {
   return require('../db/pool').getPool();
@@ -59,6 +60,7 @@ async function runOnce(deps = {}) {
     lockHeld = true;
     const result = await recoverFn(client, { graceMinutes: FREE_SEARCH_HOLD_MINUTES + 5 });
     let leadQuotaRecovery = null;
+    let searchQuotaRecovery = null;
     try {
       const recoverLead = deps.recoverOrphanedLeadHolds || leadQuotaService.recoverOrphanedLeadHolds;
       leadQuotaRecovery = await recoverLead({ limit: 100, client });
@@ -74,13 +76,23 @@ async function runOnce(deps = {}) {
       });
       leadQuotaRecovery = { failed: 1, error: lqErr && lqErr.message };
     }
+    try {
+      searchQuotaRecovery = await searchQuotaService.recoverOrphanedSearchQuotaHolds({ limit: 100 });
+      log('info', 'search_quota_orphans', searchQuotaRecovery);
+    } catch (sqErr) {
+      log('error', 'search_quota_orphan_failed', {
+        message: sqErr && sqErr.message ? sqErr.message : String(sqErr),
+      });
+      searchQuotaRecovery = { failed: 1, error: sqErr && sqErr.message };
+    }
     log('info', 'done', {
       abandoned: result.abandoned,
       holdsReleased: result.holdsReleased,
       leadQuotaReleased: leadQuotaRecovery && leadQuotaRecovery.released,
+      searchQuotaReleased: searchQuotaRecovery && searchQuotaRecovery.released,
       ms: Date.now() - startedAt,
     });
-    return { skipped: false, ...result, leadQuotaRecovery };
+    return { skipped: false, ...result, leadQuotaRecovery, searchQuotaRecovery };
   } catch (err) {
     log('error', 'failed', {
       message: err && err.message ? err.message : String(err),

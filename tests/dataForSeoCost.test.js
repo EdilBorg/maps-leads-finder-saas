@@ -1,5 +1,6 @@
 const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
+const { okResult } = require('../src/services/providers/baseProvider');
 
 // Test the cost conversion logic
 describe('DataForSEO Cost Conversion', () => {
@@ -31,16 +32,12 @@ describe('DataForSEO Cost Conversion', () => {
   });
 
   it('should handle costMicroUsd being included in metrics structure', () => {
-    // Verify the structure includes costMicroUsd when provided
-    const mockMetrics = {
+    const result = okResult([{ name: 'Shop' }], {
       rawCount: 10,
       apiCalls: 1,
       geocodeCalls: 0,
-      costMicroUsd: 5000000,  // $5
-    };
-    
-    // Verify costMicroUsd is a number as expected
-    assert.ok(mockMetrics.costMicroUsd !== undefined);
-    assert.strictEqual(typeof mockMetrics.costMicroUsd, 'number');
+      costMicroUsd: 5000000,
+    });
+    assert.equal(result.metrics.costMicroUsd, 5000000);
   });
 });

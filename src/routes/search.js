@@ -9,7 +9,7 @@ const { requireCsrf } = require('../middleware/csrf');
 const searchService = require('../services/searchService');
 const activitiesService = require('../services/savedLeadActivities');
 const appointmentsService = require('../services/savedLeadAppointments');
-const { ALLOWED_LIMITS, normalizeLimit } = require('../services/searchEngine');
+const { ALLOWED_LIMITS } = require('../services/searchEngine');
 const { isUuid } = require('../db/tenantLocks');
 
 function rejectInvalidUuid(res, value, label) {
@@ -26,7 +26,8 @@ router.post('/', requireAuth, requireVerifiedEmail, requireCsrf, async (req, res
   try {
     const query = String(req.body.query || req.body.category || '').trim();
     const location = String(req.body.location || '').trim();
-    const limit = normalizeLimit(req.body.limit);
+    const requestedLimit = Number(req.body.limit);
+    const limit = Number.isInteger(requestedLimit) ? requestedLimit : NaN;
     const filters = {
       hasPhone: Boolean(req.body.hasPhone),
       hasEmail: Boolean(req.body.hasEmail),
