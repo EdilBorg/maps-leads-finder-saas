@@ -44,8 +44,14 @@ const config = {
   trustProxyHops: (() => {
     const raw = getEnv('TRUST_PROXY_HOPS');
     if (raw === undefined || raw === '') return 0;
-    const n = parseInt(raw, 10);
-    return Number.isFinite(n) && n >= 0 ? n : 0;
+    if (!/^(0|[1-9]\d*)$/.test(raw)) {
+      throw new Error('TRUST_PROXY_HOPS must be a non-negative integer');
+    }
+    const n = Number(raw);
+    if (!Number.isSafeInteger(n)) {
+      throw new Error('TRUST_PROXY_HOPS must be a non-negative integer');
+    }
+    return n;
   })(),
 };
 

@@ -5,6 +5,7 @@
  */
 
 const { getPool } = require('../db/pool');
+const crypto = require('crypto');
 const {
   normalizeEmail,
   isValidEmail,
@@ -16,11 +17,18 @@ const {
 } = require('../utils/crypto');
 const emailService = require('./emailService');
 const { config } = require('../config/env');
+const {
+  getMemoryEmailFailures,
+  recordMemoryEmailFailure,
+  persistMemoryEmailFailures,
+  isTransientDbError,
+} = require('../middleware/rateLimit');
 
 const VERIFY_TTL_MS = 24 * 60 * 60 * 1000;
 const RESET_TTL_MS = 60 * 60 * 1000;
 const MAX_LOGIN_ATTEMPTS = 5;
 const LOGIN_WINDOW_MS = 15 * 60 * 1000;
+const LOGIN_LOCK_WAIT_MS = 3000;
 const RESEND_COOLDOWN_MS = 60 * 1000;
 
 function publicUser(row) {
@@ -132,74 +140,231 @@ async function register({ name, email, password, passwordConfirm, appUrl }) {
   }
 }
 
-async function countRecentFailedLogins(emailNormalized) {
-  const since = new Date(Date.now() - LOGIN_WINDOW_MS);
-  const { rows } = await getPool().query(
-    `SELECT COUNT(*)::int AS c FROM login_attempts
-     WHERE email_normalized = $1 AND success = FALSE AND created_at >= $2`,
-    [emailNormalized, since]
+async function recordLoginAttempt(client, emailNormalized, ip, success, attempt = {}) {
+  await client.query(
+    `INSERT INTO login_attempts (id, email_normalized, ip, success, created_at)
+     VALUES ($1, $2, $3, $4, $5)`,
+    [attempt.id || crypto.randomUUID(), emailNormalized, ip || null, success, attempt.createdAt || new Date()]
   );
-  return rows[0].c;
 }
 
-async function countRecentFailedLoginsByIp(ip) {
-  if (!ip) return 0;
-  const since = new Date(Date.now() - LOGIN_WINDOW_MS);
-  const { rows } = await getPool().query(
-    `SELECT COUNT(*)::int AS c FROM login_attempts
-     WHERE ip = $1 AND success = FALSE AND created_at >= $2`,
-    [ip, since]
-  );
-  return rows[0].c;
+async function recordFailedLogin(client, emailNormalized, ip, baselineAttempts) {
+  const attempt = { id: crypto.randomUUID(), ip: ip || null, createdAt: new Date() };
+  try {
+    await recordLoginAttempt(client, emailNormalized, ip, false, attempt);
+    return true;
+  } catch (err) {
+    if (isTransientDbError(err)) {
+      try {
+        recordMemoryEmailFailure(emailNormalized, LOGIN_WINDOW_MS, MAX_LOGIN_ATTEMPTS, baselineAttempts, attempt);
+        return true;
+      } catch (_) {
+        return false;
+      }
+    }
+    console.error('[auth] login failure counter persistence error', err && err.code ? err.code : 'DB_ERROR');
+    return false;
+  }
 }
 
-async function recordLoginAttempt(emailNormalized, ip, success) {
-  await getPool().query(
-    `INSERT INTO login_attempts (email_normalized, ip, success) VALUES ($1, $2, $3)`,
-    [emailNormalized, ip || null, success]
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
+ * A session advisory lock serializes the count-and-record decision for one
+ * normalized email. Credential lookup and Argon2 happen before acquiring the
+ * lock, so memory-hard verification does not occupy a pooled DB connection.
+ * Different email hashes use independent locks. The wait is bounded.
+ */
+async function acquireEmailLoginLock(client, emailNormalized) {
+  const deadline = Date.now() + LOGIN_LOCK_WAIT_MS;
+  do {
+    const { rows } = await client.query(
+      'SELECT pg_try_advisory_lock(hashtextextended($1, 19477)) AS locked',
+      [emailNormalized]
+    );
+    if (rows[0] && rows[0].locked) return true;
+    if (Date.now() >= deadline) return false;
+    await sleep(Math.min(25, Math.max(1, deadline - Date.now())));
+  } while (Date.now() < deadline);
+  return false;
+}
+
+async function countRecentFailedLoginAttempts(db, emailNormalized) {
+  const since = new Date(Date.now() - LOGIN_WINDOW_MS);
+  const { rows } = await db.query(
+    `SELECT created_at FROM login_attempts
+     WHERE email_normalized = $1 AND success = FALSE AND created_at >= $2
+     ORDER BY created_at ASC LIMIT $3`,
+    [emailNormalized, since, MAX_LOGIN_ATTEMPTS]
   );
+  return rows.length;
+}
+
+/**
+ * Avoid Argon2 work for an already blocked email. This check is only an
+ * optimization: login repeats the authoritative check under the email lock
+ * before recording a failure or accepting the decision.
+ */
+async function precheckEmailLoginLimit(emailNormalized, memoryFailures) {
+  if (memoryFailures && memoryFailures.count >= MAX_LOGIN_ATTEMPTS) {
+    if (!memoryFailures.attempts.length) return { limited: true };
+
+    // Pending fallback attempts must be reconciled idempotently before the
+    // memory entry is removed. Do this before Argon2 and never hold the lock
+    // while password verification runs.
+    let client;
+    let locked = false;
+    let destroyClient = false;
+    try {
+      client = await getPool().connect();
+      locked = await acquireEmailLoginLock(client, emailNormalized);
+      if (!locked) return { limited: true };
+      await persistMemoryEmailFailures(client, emailNormalized);
+      const count = await countRecentFailedLoginAttempts(client, emailNormalized);
+      return { limited: count >= MAX_LOGIN_ATTEMPTS };
+    } catch (err) {
+      if (isTransientDbError(err)) {
+        const current = getMemoryEmailFailures(emailNormalized);
+        if (current && current.count >= MAX_LOGIN_ATTEMPTS) return { limited: true };
+      }
+      console.error('[auth] login precheck unavailable', err && err.code ? err.code : 'DB_ERROR');
+      return { unavailable: true };
+    } finally {
+      if (client) {
+        if (locked) {
+          try {
+            const { rows } = await client.query(
+              'SELECT pg_advisory_unlock(hashtextextended($1, 19477)) AS unlocked',
+              [emailNormalized]
+            );
+            if (!rows[0] || rows[0].unlocked !== true) destroyClient = true;
+          } catch (_) {
+            destroyClient = true;
+          }
+        }
+        client.release(destroyClient ? new Error('advisory lock state could not be confirmed') : undefined);
+      }
+    }
+  }
+
+  try {
+    const count = await countRecentFailedLoginAttempts(getPool(), emailNormalized);
+    return { limited: count >= MAX_LOGIN_ATTEMPTS };
+  } catch (err) {
+    console.error('[auth] login precheck unavailable', err && err.code ? err.code : 'DB_ERROR');
+    return { unavailable: true };
+  }
 }
 
 async function login({ email, password, ip }) {
-  if (!isValidEmail(email) || typeof password !== 'string') {
-    return { ok: false, code: 'INVALID_CREDENTIALS' };
-  }
+  if (!isValidEmail(email)) return { ok: false, code: 'INVALID_CREDENTIALS' };
   const emailNormalized = normalizeEmail(email);
-  const failedEmail = await countRecentFailedLogins(emailNormalized);
-  const failedIp = ip ? await countRecentFailedLoginsByIp(ip) : 0;
-  if (failedEmail >= MAX_LOGIN_ATTEMPTS || failedIp >= MAX_LOGIN_ATTEMPTS) {
-    return { ok: false, code: 'RATE_LIMITED' };
-  }
+  const passwordCandidate = typeof password === 'string' ? password : '';
+  const memoryFailures = getMemoryEmailFailures(emailNormalized);
+  const precheck = await precheckEmailLoginLimit(emailNormalized, memoryFailures);
+  if (precheck.unavailable) return { ok: false, code: 'AUTH_UNAVAILABLE' };
+  if (precheck.limited) return { ok: false, code: 'RATE_LIMITED' };
 
-  const user = await findUserByNormalizedEmail(emailNormalized);
+  // Do all potentially memory-heavy verification before reserving a DB client.
+  let user;
+  try {
+    user = await findUserByNormalizedEmail(emailNormalized);
+  } catch (err) {
+    console.error('[auth] login user lookup unavailable', err && err.code ? err.code : 'DB_ERROR');
+    return { ok: false, code: 'AUTH_UNAVAILABLE' };
+  }
   let match = false;
   if (user) {
-    match = await verifyPassword(user.password_hash, password);
+    match = await verifyPassword(user.password_hash, passwordCandidate);
   } else {
     await verifyPassword(
       '$argon2id$v=19$m=65536,t=3,p=1$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
-      password
+      passwordCandidate
     ).catch(() => false);
   }
+  const credentialsInvalid = !user || !match;
 
-  if (!user || !match) {
-    await recordLoginAttempt(emailNormalized, ip, false);
-    return { ok: false, code: 'INVALID_CREDENTIALS' };
+  let client;
+  try {
+    client = await getPool().connect();
+  } catch (err) {
+    console.error('[auth] login decision storage unavailable', err && err.code ? err.code : 'DB_ERROR');
+    return { ok: false, code: 'AUTH_UNAVAILABLE' };
   }
-  if (user.status === 'suspended') {
-    await recordLoginAttempt(emailNormalized, ip, false);
-    return { ok: false, code: 'SUSPENDED' };
-  }
+  let locked = false;
+  let destroyClient = false;
+  try {
+    locked = await acquireEmailLoginLock(client, emailNormalized);
+    if (!locked) return { ok: false, code: 'AUTH_BUSY' };
 
-  if (!user.email_verified_at) {
-    return { ok: false, code: 'EMAIL_NOT_VERIFIED' };
-  }
+    try {
+      await persistMemoryEmailFailures(client, emailNormalized);
+    } catch (err) {
+      if (isTransientDbError(err)) {
+        const currentMemoryFailures = getMemoryEmailFailures(emailNormalized) || memoryFailures;
+        if (currentMemoryFailures && currentMemoryFailures.count >= MAX_LOGIN_ATTEMPTS) {
+          return { ok: false, code: 'RATE_LIMITED' };
+        }
+        if (credentialsInvalid) {
+          const baselineAttempts = currentMemoryFailures ? currentMemoryFailures.baselineAttempts : [];
+          if (await recordFailedLogin(client, emailNormalized, ip, baselineAttempts)) {
+            return { ok: false, code: 'INVALID_CREDENTIALS' };
+          }
+        }
+      }
+      console.error('[auth] login failure counter persistence error', err && err.code ? err.code : 'DB_ERROR');
+      return { ok: false, code: 'AUTH_UNAVAILABLE' };
+    }
 
-  await recordLoginAttempt(emailNormalized, ip, true);
-  await getPool().query('UPDATE users SET last_login_at = NOW(), updated_at = NOW() WHERE id = $1', [
-    user.id,
-  ]);
-  return { ok: true, user: publicUser(user) };
+    const since = new Date(Date.now() - LOGIN_WINDOW_MS);
+    const { rows: countRows } = await client.query(
+      `SELECT created_at FROM login_attempts
+       WHERE email_normalized = $1 AND success = FALSE AND created_at >= $2
+       ORDER BY created_at ASC LIMIT $3`,
+      [emailNormalized, since, MAX_LOGIN_ATTEMPTS]
+    );
+    if (countRows.length >= MAX_LOGIN_ATTEMPTS) {
+      return { ok: false, code: 'RATE_LIMITED' };
+    }
+
+    if (credentialsInvalid) {
+      const baselineAttempts = countRows.map((row) => row.created_at);
+      if (!(await recordFailedLogin(client, emailNormalized, ip, baselineAttempts))) {
+        return { ok: false, code: 'AUTH_UNAVAILABLE' };
+      }
+      return { ok: false, code: 'INVALID_CREDENTIALS' };
+    }
+    if (user.status === 'suspended') {
+      const baselineAttempts = countRows.map((row) => row.created_at);
+      if (!(await recordFailedLogin(client, emailNormalized, ip, baselineAttempts))) {
+        return { ok: false, code: 'AUTH_UNAVAILABLE' };
+      }
+      return { ok: false, code: 'SUSPENDED' };
+    }
+    if (!user.email_verified_at) return { ok: false, code: 'EMAIL_NOT_VERIFIED' };
+
+    await recordLoginAttempt(client, emailNormalized, ip, true);
+    await client.query('UPDATE users SET last_login_at = NOW(), updated_at = NOW() WHERE id = $1', [
+      user.id,
+    ]);
+    return { ok: true, user: publicUser(user) };
+  } catch (err) {
+    console.error('[auth] login decision storage error', err && err.code ? err.code : 'DB_ERROR');
+    return { ok: false, code: 'AUTH_UNAVAILABLE' };
+  } finally {
+    if (locked) {
+      try {
+        const { rows } = await client.query(
+          'SELECT pg_advisory_unlock(hashtextextended($1, 19477)) AS unlocked',
+          [emailNormalized]
+        );
+        if (!rows[0] || rows[0].unlocked !== true) destroyClient = true;
+      } catch (_) {
+        destroyClient = true;
+      }
+    }
+    client.release(destroyClient ? new Error('advisory lock state could not be confirmed') : undefined);
+  }
 }
 
 async function verifyEmail(rawToken) {

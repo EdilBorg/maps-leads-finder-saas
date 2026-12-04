@@ -1,0 +1,9 @@
+# Limites de autenticação
+
+O PostgreSQL é a fonte partilhada dos limites por IP e do histórico de falhas por email. O login permite 20 pedidos por IP em 15 minutos; cinco falhas de autenticação para o mesmo email normalizado em 15 minutos suspendem novas tentativas durante a janela restante. Registo, recuperação de palavra-passe e reenvio de verificação mantêm, respectivamente, 10/hora, 5/hora e 5/15 minutos por IP.
+
+Se ocorrer uma falha transitória de conectividade com PostgreSQL, os limites por IP passam temporariamente para contadores locais ao processo. Falhas de login já verificadas que não possam ser guardadas no PostgreSQL também contam num bucket local cujo identificador é HMAC do email normalizado. Esses contadores não são partilhados entre instâncias, desaparecem no reinício e são limitados em memória. Quando a base de dados regressa, os hits de IP são incorporados atomicamente em `rate_limit_buckets`; as falhas de email são reenviadas para `login_attempts` com IDs estáveis e `ON CONFLICT DO NOTHING`, evitando duplicados se a resposta da primeira gravação se tiver perdido. Erros estruturais de SQL, como tabela ou coluna inexistente, não activam o fallback. O login continua a falhar fechado sem PostgreSQL porque a palavra-passe não pode ser validada.
+
+O serviço de rate limit não lê `X-Forwarded-For`; usa apenas `req.ip` do Express. Se `req.ip` não estiver disponível, o pedido limitado é recusado temporariamente em vez de partilhar uma chave global. `TRUST_PROXY_HOPS` mantém o padrão `0` e rejeita valores malformados. Antes de o configurar no Render, o operador deve validar a cadeia real entre cliente, proxy e aplicação e confirmar o IP observado com pedidos directos e encaminhados.
+
+Não há política documentada de retenção para `login_attempts`. O histórico não é apagado automaticamente; uma eventual retenção deve ser definida separadamente, considerando a necessidade de auditoria e o volume de dados.

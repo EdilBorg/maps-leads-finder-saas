@@ -1,3 +1,6 @@
+const crypto = require('crypto');
+const { normalizeEmail } = require('../utils/crypto');
+
 /**
  * Shared rate-limit key builders.
  * Single source used by auth route limiters and test endpoints.
@@ -9,19 +12,32 @@ function clientIp(req) {
 }
 
 function loginRateKey(req) {
-  return `login:${clientIp(req)}`;
+  const ip = clientIp(req);
+  return ip ? `login:${ip}` : null;
 }
 
 function registerRateKey(req) {
-  return `reg:${clientIp(req)}`;
+  const ip = clientIp(req);
+  return ip ? `reg:${ip}` : null;
 }
 
 function forgotRateKey(req) {
-  return `forgot:${clientIp(req)}`;
+  const ip = clientIp(req);
+  return ip ? `forgot:${ip}` : null;
 }
 
 function resendRateKey(req) {
-  return `resend:${clientIp(req)}`;
+  const ip = clientIp(req);
+  return ip ? `resend:${ip}` : null;
+}
+
+function emailRateKey(email, secret) {
+  const normalized = normalizeEmail(email);
+  if (!normalized || typeof secret !== 'string' || secret.length < 16) {
+    throw new Error('Email rate limit key configuration is invalid');
+  }
+  const digest = crypto.createHmac('sha256', secret).update(normalized).digest('hex');
+  return `login-email:${digest}`;
 }
 
 module.exports = {
@@ -30,4 +46,5 @@ module.exports = {
   registerRateKey,
   forgotRateKey,
   resendRateKey,
+  emailRateKey,
 };

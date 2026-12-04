@@ -21,8 +21,10 @@ describe('rate limit atomic concurrency', { skip: !shouldRunDbIntegration() }, (
     ({ getPool, closePool } = require('../src/db/pool'));
     const fs = require('fs');
     const path = require('path');
-    const sql = fs.readFileSync(path.join(__dirname, '..', 'migrations', '001_auth.sql'), 'utf8');
-    await getPool().query(sql);
+    const authSql = fs.readFileSync(path.join(__dirname, '..', 'migrations', '001_auth.sql'), 'utf8');
+    const indexSql = fs.readFileSync(path.join(__dirname, '..', 'migrations', '029_auth_rate_limit_indexes.sql'), 'utf8');
+    await getPool().query(authSql);
+    await getPool().query(indexSql);
     await clearPgBucket(bucket);
   });
 
