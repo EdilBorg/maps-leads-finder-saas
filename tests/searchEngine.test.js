@@ -42,7 +42,7 @@ describe('provider registry contract', () => {
   });
 
   it('per-provider max limits for active providers', () => {
-    assert.equal(PROVIDER_MAX.dataforseo, 500);
+    assert.equal(PROVIDER_MAX.dataforseo, 700);
     assert.equal(PROVIDER_MAX.tomtom, 100);
     // historical codes retained for recovery
     assert.equal(PROVIDER_MAX.apify, 500);
@@ -59,7 +59,7 @@ describe('provider registry contract', () => {
   });
 
   it('providerLimit respects global and per-provider caps', () => {
-    assert.equal(providerLimit('dataforseo', 500), 500);
+    assert.equal(providerLimit('dataforseo', 500), 700);
     assert.equal(providerLimit('tomtom', 500), 100);
     assert.equal(providerLimit('tomtom', 100), 100);
     assert.equal(providerLimit('apify', 500), 500); // historical

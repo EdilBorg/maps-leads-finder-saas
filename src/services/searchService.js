@@ -42,6 +42,7 @@ async function recordFinancialReconcileFailure({
 }
 const {
   executeSearch,
+  PROVIDER_CODES,
   publicLead,
   clientMessageForOutcome,
   clientHintForOutcome,
@@ -97,14 +98,43 @@ function markPendingProvidersCancelled(providers) {
   });
 }
 
+function initialProviderProgress(authProviders) {
+  const authorized = Array.isArray(authProviders) ? authProviders : [];
+  return PROVIDER_CODES.map((code) => {
+    const provider = authorized.find((item) => item && item.code === code);
+    if (!provider || !provider.allowed) {
+      return { code, status: 'skipped_quota', count: 0, reason: provider && provider.reason || null };
+    }
+    return { code, status: 'pending', count: 0 };
+  });
+}
+
 async function updateProviderProgress(pool, searchId, userId, progress) {
   const code = progress && progress.code;
   if (!code) return;
   const uiStatus = mapProviderUiStatus(progress.status, progress.errorCode);
-  const count = typeof progress.count === 'number' ? progress.count : 0;
+  const count = Number.isFinite(progress.count) && progress.count >= 0 ? progress.count : 0;
   const entry = { code, status: uiStatus, count };
-  if (progress.errorCode) entry.errorCode = progress.errorCode;
-  if (progress.durationMs != null) entry.durationMs = progress.durationMs;
+  if (progress.errorCode) entry.errorCode = String(progress.errorCode).slice(0, 120);
+  if (Number.isFinite(progress.durationMs)) entry.durationMs = progress.durationMs;
+  const metrics = progress.metrics && typeof progress.metrics === 'object' ? progress.metrics : {};
+  const safeMetrics = {};
+  for (const key of ['rawCount', 'apiCalls', 'geocodeCalls', 'costMicroUsd']) {
+    if (Number.isFinite(metrics[key])) safeMetrics[key] = metrics[key];
+  }
+  for (const key of ['requestSent', 'pendingRemote']) {
+    if (typeof metrics[key] === 'boolean') safeMetrics[key] = metrics[key];
+  }
+  if (Object.keys(safeMetrics).length) entry.metrics = safeMetrics;
+  for (const key of ['requestSent', 'pendingRemote']) {
+    if (typeof progress[key] === 'boolean') entry[key] = progress[key];
+  }
+  for (const key of ['externalRunId', 'runId', 'snapshotId']) {
+    if (typeof progress[key] === 'string' || typeof progress[key] === 'number') {
+      const id = String(progress[key]).slice(0, 512);
+      if (id) entry[key] = id;
+    }
+  }
   try {
     await pool.query(
       `UPDATE searches
@@ -260,11 +290,7 @@ async function startSearch(opts) {
       const quotaHoldId = auth.quotaHoldId || null;
       const finalLimit = auth.limit != null ? Number(auth.limit) : limit;
       const allowedCodes = (auth.providers || []).filter((p) => p.allowed).map((p) => p.code);
-      const providersInit = ['apify', 'tomtom', 'brightdata'].map((code) => {
-        const p = (auth.providers || []).find((x) => x.code === code);
-        if (p && !p.allowed) return { code, status: 'skipped_quota', count: 0, reason: p.reason || null };
-        return { code, status: 'pending', count: 0 };
-      });
+      const providersInit = initialProviderProgress(auth.providers);
 
       await client.query(
         `UPDATE searches SET filters=$2::jsonb, providers_used=$3::jsonb
@@ -1413,4 +1439,5 @@ module.exports = {
   mapProviderUiStatus,
   startHoldRenewal,
   updateProviderProgress,
+  initialProviderProgress,
 };

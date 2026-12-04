@@ -195,19 +195,35 @@ async function markSearchQuotaPendingRemote(client, { userId, searchId }) {
 
 function classifyProviderState(providers) {
   let sent = false;
+  let uncertain = false;
+  let observed = false;
   for (const provider of Array.isArray(providers) ? providers : []) {
+    if (!provider || typeof provider !== 'object') continue;
+    observed = true;
     const metrics = provider && provider.metrics || {};
-    if (provider && (provider.pendingRemote === true || metrics.pendingRemote === true || provider.status === 'running')) return 'pending_remote';
-    if (provider && provider.requestSent === true || metrics.requestSent === true
-      || Number(metrics.apiCalls) > 0) sent = true;
+    if (provider.pendingRemote === true || metrics.pendingRemote === true || provider.status === 'running') return 'pending_remote';
+    if (provider.requestSent === true || metrics.requestSent === true || Number(metrics.apiCalls) > 0) {
+      sent = true;
+      continue;
+    }
+    const explicitlySkipped = typeof provider.status === 'string'
+      && (provider.status.startsWith('skipped_') || provider.status === 'not_configured');
+    const provedNotSent = (provider.requestSent === false || metrics.requestSent === false)
+      && Number(metrics.apiCalls || 0) === 0
+      && provider.pendingRemote !== true && metrics.pendingRemote !== true;
+    if (explicitlySkipped || provedNotSent) continue;
+    uncertain = true;
   }
-  return sent ? 'sent' : 'not_sent';
+  if (sent) return 'sent';
+  if (uncertain || !observed) return 'unknown';
+  return 'not_sent';
 }
 
 async function settleSearchQuota(client, { userId, searchId, providers = [], reason = 'search_finished' }) {
   const state = classifyProviderState(providers);
   if (state === 'pending_remote') return markSearchQuotaPendingRemote(client, { userId, searchId });
   if (state === 'sent') return commitSearchQuota(client, { userId, searchId });
+  if (state === 'unknown') return markSearchQuotaPendingRemote(client, { userId, searchId });
 
   const { rows } = await client.query(
     `SELECT 1 FROM pending_remote_executions
@@ -229,6 +245,7 @@ async function deferCancelledSearchQuota(client, { userId, searchId, providers =
   const state = classifyProviderState(providers);
   if (state === 'pending_remote') return markSearchQuotaPendingRemote(client, { userId, searchId });
   if (state === 'sent') return commitSearchQuota(client, { userId, searchId });
+  if (state === 'unknown') return markSearchQuotaPendingRemote(client, { userId, searchId });
   const { rows: remoteRows } = await client.query(
     `SELECT 1 FROM pending_remote_executions WHERE user_id = $1 AND search_id = $2
      AND status IN ('pending', 'reconciling', 'intervention') LIMIT 1`, [userId, searchId]
@@ -295,7 +312,7 @@ async function recoverOrphanedSearchQuotaHolds({ limit = 100 } = {}) {
       if (activeRemote.length) {
         transition = await markSearchQuotaPendingRemote(client, candidate);
         result.held += transition.pendingRemote ? 1 : 0;
-      } else if (state === 'pending_remote') {
+      } else if (state === 'pending_remote' || state === 'unknown') {
         const tomtom = providers.find((provider) => provider && provider.code === 'tomtom'
           && (provider.status === 'running' || provider.pendingRemote === true
             || (provider.metrics && provider.metrics.pendingRemote === true)));
@@ -351,11 +368,48 @@ async function recoverOrphanedSearchQuotaHolds({ limit = 100 } = {}) {
             reason: 'orphaned_tomtom_outcome_unknown',
           }, { client });
         }
+        const dataForSeo = providers.find((provider) => provider && provider.code === 'dataforseo');
+        if (dataForSeo && (dataForSeo.pendingRemote === true || dataForSeo.requestSent === true
+          || dataForSeo.status === 'running' || state === 'unknown')) {
+          const savedReservation = (Array.isArray(filters.reservations) ? filters.reservations : [])
+            .find((item) => item && item.code === 'dataforseo' && item.reserve);
+          if (savedReservation && savedReservation.reserve && savedReservation.reserve.periodStart) {
+            const financial = savedReservation.reserve;
+            const proof = await providerUsageService.getSearchReservationProof(client, {
+              userId: candidate.user_id,
+              searchId: candidate.search_id,
+              providerCode: 'dataforseo',
+              required: true,
+              expected: financial,
+            });
+            const quotaService = require('./quotaService');
+            const externalRunId = dataForSeo.externalRunId || dataForSeo.runId || dataForSeo.snapshotId
+              || (dataForSeo.metrics && (dataForSeo.metrics.externalRunId || dataForSeo.metrics.runId
+                || dataForSeo.metrics.snapshotId)) || null;
+            await quotaService.markPendingRemote(candidate.user_id, candidate.search_id, 'dataforseo', {
+              ...(proof.status === 'verified' ? proof.reservation : financial),
+            }, {
+              ...(externalRunId ? { externalRunId, runId: dataForSeo.runId, snapshotId: dataForSeo.snapshotId } : {
+                unknownRemote: true, allowMissingId: true,
+              }),
+              requestSent: dataForSeo.requestSent === true
+                || !!(dataForSeo.metrics && dataForSeo.metrics.requestSent === true),
+              pendingRemote: true,
+              apiCalls: dataForSeo.metrics && dataForSeo.metrics.apiCalls,
+              financialIdentity: proof.status === 'verified' ? 'verified' : 'unverified',
+              financialIdentityReason: proof.reason || null,
+              reason: externalRunId ? 'orphaned_dataforseo_task' : 'orphaned_dataforseo_outcome_unknown',
+            }, { client });
+          }
+        }
         transition = await markSearchQuotaPendingRemote(client, candidate);
         result.held += transition.pendingRemote ? 1 : 0;
       } else if (state === 'sent') {
         transition = await commitSearchQuota(client, candidate);
         result.committed += transition.units ? 1 : 0;
+      } else if (state === 'unknown') {
+        transition = await markSearchQuotaPendingRemote(client, candidate);
+        result.held += transition.pendingRemote ? 1 : 0;
       } else {
         transition = await releaseSearchQuota(client, { ...candidate, reason: 'abandoned_before_send' });
         result.released += transition.released ? 1 : 0;

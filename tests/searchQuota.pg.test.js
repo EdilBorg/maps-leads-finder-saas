@@ -74,6 +74,8 @@ describe('search quota PG integration', { skip: !RUN }, () => {
     if (!pool || !users.length) return;
     await pool.query(`DELETE FROM tomtom_intervention_events WHERE actor_user_id=ANY($1::uuid[]) OR pending_remote_id IN (SELECT id FROM pending_remote_executions WHERE search_id=ANY($2::uuid[]))`, [users, searches]);
     await pool.query(`DELETE FROM pending_remote_executions WHERE search_id=ANY($1::uuid[])`, [searches]);
+    await pool.query(`DELETE FROM provider_usage_events WHERE user_id=ANY($1::uuid[])`, [users]);
+    await pool.query(`DELETE FROM provider_usage WHERE user_id=ANY($1::uuid[])`, [users]);
     await pool.query(`DELETE FROM search_quota_holds WHERE user_id=ANY($1::uuid[])`, [users]);
     await pool.query(`DELETE FROM searches WHERE user_id=ANY($1::uuid[])`, [users]);
     await pool.query(`DELETE FROM subscriptions WHERE user_id=ANY($1::uuid[])`, [users]);
@@ -138,7 +140,11 @@ describe('search quota PG integration', { skip: !RUN }, () => {
     try {
       await c.query('BEGIN');
       await quota.settleSearchQuota(c, { userId, searchId: sent, providers: [{ requestSent: true }] });
-      await quota.settleSearchQuota(c, { userId, searchId: released, providers: [] });
+      await quota.settleSearchQuota(c, {
+        userId, searchId: released,
+        providers: [{ code: 'dataforseo', status: 'failed', requestSent: false,
+          metrics: { apiCalls: 0, requestSent: false, pendingRemote: false } }],
+      });
       await quota.settleSearchQuota(c, { userId, searchId: uncertain, providers: [{ status: 'running' }] });
       await c.query('COMMIT');
     } catch (err) { await c.query('ROLLBACK'); throw err; }
@@ -148,6 +154,105 @@ describe('search quota PG integration', { skip: !RUN }, () => {
     assert.equal(byId.get(sent), 'committed');
     assert.equal(byId.get(released), 'released');
     assert.equal(byId.get(uncertain), 'pending_remote');
+  });
+
+  it('recovery releases only a proven pre-send failure and protects uncertain or confirmed DataForSEO POSTs', async () => {
+    const userId = await makeUser();
+    const uncertain = await makeSearch(userId);
+    const notSent = await makeSearch(userId);
+    const sent = await makeSearch(userId);
+    for (const searchId of [uncertain, notSent, sent]) assert.equal((await reserve(userId, searchId, 100)).ok, true);
+
+    await pool.query(
+      `UPDATE searches SET providers_used=$2::jsonb WHERE id=$1`,
+      [uncertain, JSON.stringify([{ code: 'dataforseo', status: 'empty' }])]
+    );
+    await pool.query(
+      `UPDATE search_quota_holds SET status='pending_remote', hold_expires_at=NULL,
+         updated_at=NOW() - INTERVAL '10 minutes' WHERE search_id=$1`, [uncertain]
+    );
+    await pool.query(
+      `UPDATE searches SET providers_used=$2::jsonb WHERE id=$1`,
+      [notSent, JSON.stringify([{
+        code: 'dataforseo', status: 'failed', requestSent: false, pendingRemote: false,
+        metrics: { apiCalls: 0, requestSent: false, pendingRemote: false },
+      }])]
+    );
+    await pool.query(
+      `UPDATE search_quota_holds SET hold_expires_at=NOW() - INTERVAL '10 minutes' WHERE search_id=$1`, [notSent]
+    );
+    await pool.query(
+      `UPDATE searches SET providers_used=$2::jsonb WHERE id=$1`,
+      [sent, JSON.stringify([{
+        code: 'dataforseo', status: 'no_results', requestSent: true,
+        metrics: { apiCalls: 1, requestSent: true, pendingRemote: false },
+      }])]
+    );
+    await pool.query(
+      `UPDATE search_quota_holds SET hold_expires_at=NOW() - INTERVAL '10 minutes' WHERE search_id=$1`, [sent]
+    );
+
+    const recovered = await quota.recoverOrphanedSearchQuotaHolds({ limit: 10000 });
+    assert.ok(recovered.released >= 1);
+    assert.ok(recovered.committed >= 1);
+    assert.ok(recovered.held >= 1);
+    const { rows } = await pool.query(
+      `SELECT search_id,status FROM search_quota_holds WHERE search_id=ANY($1::uuid[])`,
+      [[uncertain, notSent, sent]]
+    );
+    const byId = new Map(rows.map((row) => [row.search_id, row.status]));
+    assert.equal(byId.get(uncertain), 'pending_remote');
+    assert.equal(byId.get(notSent), 'released');
+    assert.equal(byId.get(sent), 'committed');
+  });
+
+  it('routes an uncertain DataForSEO send without an ID to intervention without inventing an ID', async () => {
+    const userId = await makeUser();
+    const searchId = await makeSearch(userId);
+    assert.equal((await reserve(userId, searchId, 100)).ok, true);
+    const periodStart = new Date(Date.UTC(2026, 11, 1));
+    const periodEnd = new Date(Date.UTC(2027, 0, 1));
+    const providerUsage = require('../src/services/providerUsageService');
+    const providerReserve = await providerUsage.reserve({
+      userId, providerCode: 'dataforseo', periodStart, periodEnd,
+      results: 700, apiCalls: 1, searchId,
+      idempotencyKey: `reserve:${userId}:${searchId}:dataforseo`,
+    });
+    assert.equal(providerReserve.ok, true);
+    const savedReservation = {
+      periodStart, periodEnd,
+      reservedResults: providerReserve.reservedResults,
+      reservedCostMicroUsd: providerReserve.reservedCostMicroUsd,
+      reservedApiCalls: providerReserve.reservedApiCalls,
+      unitCostMicroUsd: providerReserve.unitCostMicroUsd,
+      fixedExecutionCostMicroUsd: providerReserve.fixedExecutionCostMicroUsd,
+      includeFixedCost: providerReserve.includeFixedCost,
+      pricingVersion: providerReserve.pricingVersion,
+    };
+    await pool.query(
+      `UPDATE searches SET providers_used=$2::jsonb, filters=$3::jsonb WHERE id=$1`,
+      [searchId, JSON.stringify([{ code: 'dataforseo', status: 'error', pendingRemote: true,
+        requestSent: true, errorCode: 'REMOTE_PERSIST_FAILED',
+        metrics: { apiCalls: 1, pendingRemote: true, requestSent: true } }]),
+        JSON.stringify({ reservations: [{ code: 'dataforseo', reserve: savedReservation }] })]
+    );
+    await pool.query(
+      `UPDATE search_quota_holds SET status='pending_remote', hold_expires_at=NULL,
+         updated_at=NOW() - INTERVAL '10 minutes' WHERE search_id=$1`, [searchId]
+    );
+
+    const recovered = await quota.recoverOrphanedSearchQuotaHolds({ limit: 10000 });
+    assert.ok(recovered.held >= 1);
+    const { rows } = await pool.query(
+      `SELECT status,external_run_id,metadata FROM pending_remote_executions
+       WHERE search_id=$1 AND provider_code='dataforseo'`, [searchId]
+    );
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].status, 'intervention');
+    assert.equal(rows[0].external_run_id, null);
+    assert.equal(rows[0].metadata.unknownRemote, true);
+    const { rows: holds } = await pool.query(`SELECT status FROM search_quota_holds WHERE search_id=$1`, [searchId]);
+    assert.equal(holds[0].status, 'pending_remote');
   });
 
   it('recovery converts an orphaned TomTom hold into intervention and preserves global quota', async () => {

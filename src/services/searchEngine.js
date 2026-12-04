@@ -529,6 +529,12 @@ async function executeSearch(input, opts = {}) {
           status: out.result.status,
           count: Array.isArray(out.result.results) ? out.result.results.length : 0,
           errorCode: out.result.errorCode || null,
+          metrics: out.result.metrics || null,
+          externalRunId: out.result.externalRunId || out.result.runId || out.result.snapshotId || null,
+          runId: out.result.runId || null,
+          snapshotId: out.result.snapshotId || null,
+          requestSent: out.result.requestSent,
+          pendingRemote: out.result.pendingRemote,
         });
       } catch (_) {}
     }
@@ -600,6 +606,12 @@ async function executeSearch(input, opts = {}) {
           status: out.result.status,
           count: Array.isArray(out.result.results) ? out.result.results.length : 0,
           errorCode: out.result.errorCode || null,
+          metrics: out.result.metrics || null,
+          externalRunId: out.result.externalRunId || out.result.runId || out.result.snapshotId || null,
+          runId: out.result.runId || null,
+          snapshotId: out.result.snapshotId || null,
+          requestSent: out.result.requestSent,
+          pendingRemote: out.result.pendingRemote,
         });
       } catch (_) {}
     }

@@ -109,6 +109,37 @@ describe('provider progress persistence (pg)', { skip: !RUN }, () => {
     assert.equal(by.brightdata.status, 'pending');
   });
 
+  it('keeps the active provider contract and persists DataForSEO recovery metadata', async () => {
+    const { updateProviderProgress, initialProviderProgress } = require('../src/services/searchService');
+    const initial = initialProviderProgress([
+      { code: 'dataforseo', allowed: true },
+      { code: 'tomtom', allowed: true },
+      { code: 'apify', allowed: true },
+      { code: 'brightdata', allowed: true },
+    ]);
+    assert.deepEqual(initial.map((p) => p.code), ['dataforseo', 'tomtom']);
+    const searchId = await insertRunningSearch(initial);
+    await updateProviderProgress(pool, searchId, ownedUserId, {
+      code: 'dataforseo', status: 'error', count: 0, errorCode: 'REMOTE_PERSIST_FAILED',
+      requestSent: true, pendingRemote: true, externalRunId: 'task-private-123',
+      metrics: {
+        apiCalls: 1, rawCount: 0, pendingRemote: true, requestSent: true,
+        authToken: 'must-not-persist', requestPayload: { keyword: 'private' },
+      },
+    });
+    const { rows } = await pool.query(`SELECT providers_used FROM searches WHERE id=$1`, [searchId]);
+    const providers = rows[0].providers_used;
+    assert.deepEqual(providers.map((p) => p.code), ['dataforseo', 'tomtom']);
+    assert.equal(providers[0].status, 'failed');
+    assert.equal(providers[0].requestSent, true);
+    assert.equal(providers[0].pendingRemote, true);
+    assert.equal(providers[0].externalRunId, 'task-private-123');
+    assert.equal(providers[0].metrics.apiCalls, 1);
+    assert.equal(Object.hasOwn(providers[0].metrics, 'authToken'), false);
+    assert.equal(Object.hasOwn(providers[0].metrics, 'requestPayload'), false);
+    assert.equal(providers[1].status, 'pending');
+  });
+
   it('handles concurrent updates without loss', async () => {
     const { updateProviderProgress } = require('../src/services/searchService');
     const searchId = await insertRunningSearch([

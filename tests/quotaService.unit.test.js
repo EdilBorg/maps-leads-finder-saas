@@ -35,7 +35,14 @@ describe('commercial search unit cost', () => {
     assert.equal(searchQuotaService.classifyProviderState([{ code: 'tomtom', status: 'running' }]), 'pending_remote');
     assert.equal(searchQuotaService.classifyProviderState([{ code: 'tomtom', requestSent: true }]), 'sent');
     assert.equal(searchQuotaService.classifyProviderState([{ code: 'dataforseo', metrics: { pendingRemote: true } }]), 'pending_remote');
-    assert.equal(searchQuotaService.classifyProviderState([{ code: 'dataforseo', status: 'empty' }]), 'not_sent');
+    assert.equal(searchQuotaService.classifyProviderState([{ code: 'dataforseo', status: 'empty' }]), 'unknown');
+    assert.equal(searchQuotaService.classifyProviderState([{
+      code: 'dataforseo', status: 'error', requestSent: false, pendingRemote: false,
+      metrics: { apiCalls: 0, requestSent: false, pendingRemote: false },
+    }]), 'not_sent');
+    assert.equal(searchQuotaService.classifyProviderState([{
+      code: 'dataforseo', status: 'empty', requestSent: true, metrics: { apiCalls: 1 },
+    }]), 'sent');
   });
 });
 
@@ -53,5 +60,20 @@ describe('okResult metrics', () => {
 describe('searchEngine providers', () => {
   it('limits new searches to DataForSEO and TomTom', () => {
     assert.deepEqual(PROVIDER_CODES, ['dataforseo', 'tomtom']);
+  });
+});
+
+describe('initial provider progress', () => {
+  it('initializes only DataForSEO and TomTom and marks unauthorized providers skipped', () => {
+    const { initialProviderProgress } = require('../src/services/searchService');
+    assert.deepEqual(initialProviderProgress([
+      { code: 'dataforseo', allowed: true },
+      { code: 'tomtom', allowed: false, reason: 'quota_exhausted' },
+      { code: 'apify', allowed: true },
+      { code: 'brightdata', allowed: true },
+    ]), [
+      { code: 'dataforseo', status: 'pending', count: 0 },
+      { code: 'tomtom', status: 'skipped_quota', count: 0, reason: 'quota_exhausted' },
+    ]);
   });
 });

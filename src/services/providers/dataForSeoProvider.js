@@ -249,6 +249,8 @@ async function postTask(taskBody, signal) {
   if (!task) {
     const err = new Error('DataForSEO task_post returned no tasks');
     err.code = 'INVALID_RESPONSE';
+    err.requestSent = true;
+    err.requestUncertain = true;
     throw err;
   }
 
@@ -257,12 +259,16 @@ async function postTask(taskBody, signal) {
     const err = new Error(task.status_message || `DataForSEO task status ${task.status_code}`);
     err.code = 'API_ERROR';
     err.httpStatus = task.status_code;
+    err.requestSent = true;
+    err.requestUncertain = false;
     throw err;
   }
 
   if (!task.id) {
     const err = new Error('DataForSEO task_post missing task id');
     err.code = 'INVALID_RESPONSE';
+    err.requestSent = true;
+    err.requestUncertain = true;
     throw err;
   }
 
@@ -436,6 +442,17 @@ async function search(criteria, signalOrOpts) {
             postedCost != null ? Math.round(Number(postedCost) * 1_000_000) : null,
           externalRunId: taskId, runId: taskId, snapshotId: taskId,
         };
+      } else if (err.requestSent) {
+        out.requestSent = true;
+        out.pendingRemote = err.requestUncertain !== false;
+        out.metrics = {
+          rawCount: 0, apiCalls: 1, geocodeCalls: 0,
+          requestSent: true, pendingRemote: out.pendingRemote,
+        };
+      } else {
+        out.requestSent = false;
+        out.pendingRemote = false;
+        out.metrics = { rawCount: 0, apiCalls: 0, geocodeCalls: 0, requestSent: false, pendingRemote: false };
       }
       return out;
     }
@@ -455,6 +472,7 @@ async function search(criteria, signalOrOpts) {
         snapshotId: taskId,
       });
       out.pendingRemote = true;
+      out.requestSent = true;
       out.externalRunId = taskId;
       out.runId = taskId;
       out.snapshotId = taskId;
@@ -478,6 +496,7 @@ async function search(criteria, signalOrOpts) {
         snapshotId: taskId,
       });
       out.pendingRemote = true;
+      out.requestSent = true;
       out.externalRunId = taskId;
       out.runId = taskId;
       out.snapshotId = taskId;
@@ -486,6 +505,7 @@ async function search(criteria, signalOrOpts) {
         apiCalls: 1,
         geocodeCalls: 0,
         pendingRemote: true,
+        requestSent: true,
         externalRunId: taskId,
         runId: taskId,
         snapshotId: taskId,
@@ -530,10 +550,14 @@ async function search(criteria, signalOrOpts) {
       };
       return out;
     }
-    return errorResult(err.code || 'PROVIDER_ERROR', err.message || 'dataforseo failed', {
+    const out = errorResult(err.code || 'PROVIDER_ERROR', err.message || 'dataforseo failed', {
       httpStatus: err.httpStatus || null,
-      errorStage: 'search',
+      errorStage: 'before_post',
     });
+    out.requestSent = false;
+    out.pendingRemote = false;
+    out.metrics = { rawCount: 0, apiCalls: 0, geocodeCalls: 0, requestSent: false, pendingRemote: false };
+    return out;
   }
 }
 
