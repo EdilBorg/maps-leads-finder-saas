@@ -372,6 +372,17 @@ router.get('/:id/status', requireAuth, requireVerifiedEmail, async (req, res, ne
   }
 });
 
+router.get('/:id/diagnostics', requireAuth, requireVerifiedEmail, async (req, res, next) => {
+  try {
+    if (rejectInvalidUuid(res, req.params.id, 'Identificador da pesquisa')) return;
+    const diagnostics = await searchService.getSearchDiagnostics(req.session.userId, req.params.id);
+    if (!diagnostics) return res.status(404).json({ error: 'Pesquisa não encontrada.' });
+    return res.json(diagnostics);
+  } catch (err) {
+    return next(err);
+  }
+});
+
 router.post('/:id/cancel', requireAuth, requireVerifiedEmail, requireCsrf, async (req, res, next) => {
   try {
     if (rejectInvalidUuid(res, req.params.id, 'Identificador da pesquisa')) return;
