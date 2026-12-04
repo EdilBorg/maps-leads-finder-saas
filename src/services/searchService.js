@@ -993,7 +993,7 @@ async function getSearchStatus(userId, searchId) {
   );
   if (!rows[0]) return null;
   const s = rows[0];
-  const providers = Array.isArray(s.providers_used) ? s.providers_used : [];
+  const providers = Array.isArray(s.providers_used) ? s.providers_used.map(safeProviderDiagnostic) : [];
   return {
     searchId: s.id,
     query: s.query,
@@ -1012,6 +1012,98 @@ async function getSearchStatus(userId, searchId) {
     startedAt: s.started_at,
     completedAt: s.completed_at,
   };
+}
+
+const SAFE_PROVIDER_ERROR_CODES = new Set([
+  'AUTH_ERROR', 'HTTP_ERROR', 'API_ERROR', 'TIMEOUT', 'PROVIDER_TIMEOUT',
+  'NOT_CONFIGURED', 'INVALID_RESPONSE', 'CANCELLED', 'REMOTE_PERSIST_FAILED',
+]);
+const SAFE_PROVIDER_STATUSES = new Set([
+  'pending', 'running', 'ok', 'empty', 'error', 'not_configured', 'cancelled',
+  'completed', 'no_results', 'failed', 'skipped_quota', 'skipped_sufficient',
+  'skipped_primary_failed', 'skipped',
+]);
+
+function safeCount(value) {
+  if (value == null || value === '') return null;
+  const n = Number(value);
+  return Number.isFinite(n) && n >= 0 ? n : null;
+}
+
+function safeProviderDiagnostic(provider) {
+  const code = ['dataforseo', 'tomtom'].includes(provider && provider.code) ? provider.code : 'unknown';
+  const rawStatus = String(provider && provider.status || 'unknown');
+  const status = SAFE_PROVIDER_STATUSES.has(rawStatus) ? rawStatus : 'unknown';
+  const metrics = provider && provider.metrics && typeof provider.metrics === 'object' ? provider.metrics : {};
+  const rawCount = safeCount(metrics.rawCount) ?? safeCount(provider && provider.count);
+  const diagnostic = { code, status, received: rawCount, normalized: null, deduplicated: null };
+  if (provider && provider.pendingRemote === true || metrics.pendingRemote === true) {
+    diagnostic.state = 'task_pending';
+  } else if (status === 'not_configured') {
+    diagnostic.state = 'not_configured';
+  } else if (status.startsWith('skipped_')) {
+    diagnostic.state = 'skipped';
+    diagnostic.reason = status;
+  } else if (status === 'empty') {
+    diagnostic.state = 'completed_empty';
+  } else if (status === 'ok') {
+    diagnostic.state = 'succeeded';
+  } else if (status === 'error') {
+    diagnostic.state = 'failed';
+  } else {
+    diagnostic.state = status;
+  }
+  const errorCode = String(provider && provider.errorCode || '').toUpperCase();
+  if (SAFE_PROVIDER_ERROR_CODES.has(errorCode)) diagnostic.errorCode = errorCode;
+  const errorStates = {
+    AUTH_ERROR: 'authentication_rejected',
+    HTTP_ERROR: 'http_error',
+    API_ERROR: 'api_error',
+    TIMEOUT: 'timeout',
+    PROVIDER_TIMEOUT: 'timeout',
+    REMOTE_PERSIST_FAILED: 'remote_task_persistence_error',
+  };
+  if (errorStates[errorCode]) diagnostic.state = errorStates[errorCode];
+  if (Number.isInteger(Number(provider && provider.httpStatus)) && Number(provider.httpStatus) >= 100 && Number(provider.httpStatus) <= 599) {
+    diagnostic.httpStatus = Number(provider.httpStatus);
+  }
+  if (provider && typeof provider.errorStage === 'string' && /^[a-z_]{1,32}$/i.test(provider.errorStage)) {
+    diagnostic.errorStage = provider.errorStage;
+  }
+  const apiCalls = safeCount(metrics.apiCalls);
+  const geocodeCalls = safeCount(metrics.geocodeCalls);
+  if (apiCalls != null) diagnostic.apiCalls = apiCalls;
+  if (geocodeCalls != null) diagnostic.geocodeCalls = geocodeCalls;
+  return diagnostic;
+}
+
+function buildSearchDiagnostics(row) {
+  const providers = Array.isArray(row.providers_used) ? row.providers_used : [];
+  const stored = safeCount(row.total_after_filters);
+  return {
+    searchId: row.id,
+    status: row.status,
+    providers: providers.map(safeProviderDiagnostic),
+    totals: {
+      received: safeCount(row.total_raw),
+      normalized: safeCount(row.total_normalized),
+      deduplicated: safeCount(row.total_after_dedup),
+      stored,
+    },
+    persistence: row.error_summary === 'persist_failure' ? 'error'
+      : row.status === 'running' ? 'pending' : 'recorded',
+  };
+}
+
+async function getSearchDiagnostics(userId, searchId) {
+  const pool = getPool();
+  const { rows } = await pool.query(
+    `SELECT id, status, providers_used, total_raw, total_normalized,
+            total_after_dedup, total_after_filters, error_summary
+     FROM searches WHERE id=$1 AND user_id=$2`,
+    [searchId, userId]
+  );
+  return rows[0] ? buildSearchDiagnostics(rows[0]) : null;
 }
 
 async function runAndPersist(opts) {
@@ -1088,7 +1180,7 @@ async function getSearchResults(userId, searchId) {
       status: s.status, resultsCount: s.total_after_filters, createdAt: s.created_at,
     },
     results: rows.map(mapPublicRow),
-    providers: Array.isArray(s.providers_used) ? s.providers_used : [],
+    providers: Array.isArray(s.providers_used) ? s.providers_used.map(safeProviderDiagnostic) : [],
     totals: {
       raw: s.total_raw,
       normalized: s.total_normalized,
@@ -1380,6 +1472,9 @@ module.exports = {
   startSearch,
   cancelSearch,
   getSearchStatus,
+  getSearchDiagnostics,
+  buildSearchDiagnostics,
+  safeProviderDiagnostic,
   runAndPersist,
   listSearches,
   getSearchResults,
