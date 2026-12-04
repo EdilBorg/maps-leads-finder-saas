@@ -64,7 +64,15 @@ async function getCsrf(app, cookie) {
 
 describe('CSRF protection', () => {
   let app;
-  before(() => {
+  before(async () => {
+    if (hasDb) {
+      assertSafeTestDatabase();
+      const fs = require('fs');
+      const path = require('path');
+      const { getPool } = require('../src/db/pool');
+      const sql = fs.readFileSync(path.join(__dirname, '..', 'migrations', '001_auth.sql'), 'utf8');
+      await getPool().query(sql);
+    }
     const { createApp } = require('../src/app');
     app = createApp({ sessionStore: new session.MemoryStore() });
   });
@@ -135,7 +143,14 @@ describe('auth integration', { skip: !hasDb }, () => {
 
   after(async () => {
     try {
-      await clearAuthTestState({ emails: [email, `ratelimit_${suffix}@example.com`] });
+      await clearAuthTestState({ emails: [
+        email,
+        `ratelimit_${suffix}@example.com`,
+        `parallel_${suffix}@example.com`,
+        `parallel_a_${suffix}@example.com`,
+        `parallel_b_${suffix}@example.com`,
+        `unknown_${suffix}@example.com`,
+      ] });
     } catch (_) {}
     try {
       await getPool().query('DELETE FROM users WHERE email_normalized LIKE $1', [
@@ -192,6 +207,10 @@ describe('auth integration', { skip: !hasDb }, () => {
   });
 
   it('logs in with valid credentials', async () => {
+    await getPool().query(
+      'UPDATE users SET email_verified_at = NOW() WHERE email_normalized = $1',
+      [email.toLowerCase()]
+    );
     const res = await post('/api/auth/login', { email, password });
     assert.equal(res.statusCode, 200);
     assert.ok(res.cookie);
@@ -204,12 +223,28 @@ describe('auth integration', { skip: !hasDb }, () => {
     assert.equal(res.json().error, 'Credenciais inválidas.');
   });
 
+  it('returns the same generic response for unknown and known emails with a wrong password', async () => {
+    const known = await post('/api/auth/login', { email, password: 'wrong-password-enumeration' });
+    const unknown = await post('/api/auth/login', {
+      email: `unknown_${suffix}@example.com`,
+      password: 'wrong-password-enumeration',
+    });
+    assert.equal(known.statusCode, 401);
+    assert.equal(unknown.statusCode, 401);
+    assert.equal(known.json().error, 'Credenciais inválidas.');
+    assert.equal(unknown.json().error, known.json().error);
+  });
+
   it('rejects unauthenticated /me', async () => {
     const res = await request(app, { path: '/api/auth/me' });
     assert.equal(res.statusCode, 401);
   });
 
   it('allows /me with session and logout invalidates', async () => {
+    await getPool().query(
+      'UPDATE users SET email_verified_at = NOW() WHERE email_normalized = $1',
+      [email.toLowerCase()]
+    );
     const login = await post('/api/auth/login', { email, password });
     assert.equal(login.statusCode, 200);
     const cookie = login.cookie;
@@ -305,5 +340,57 @@ describe('auth integration', { skip: !hasDb }, () => {
       }
     }
     assert.equal(limited, true);
+  });
+
+  it('serializes concurrent failed logins for one email and records at most five', async () => {
+    const authService = require('../src/services/authService');
+    const target = `parallel_${suffix}@example.com`;
+    await clearAuthTestState({ emails: [target] });
+    const results = await Promise.all(
+      Array.from({ length: 6 }, (_, index) => authService.login({
+        email: target,
+        password: 'wrong-password-parallel',
+        ip: `198.51.100.${index + 1}`,
+      }))
+    );
+    assert.equal(results.filter((result) => result.code === 'INVALID_CREDENTIALS').length, 5);
+    assert.equal(results.filter((result) => result.code === 'RATE_LIMITED').length, 1);
+    const { rows } = await getPool().query(
+      `SELECT COUNT(*)::int AS count FROM login_attempts
+       WHERE email_normalized = $1 AND success = FALSE AND created_at >= NOW() - interval '15 minutes'`,
+      [target.toLowerCase()]
+    );
+    assert.equal(rows[0].count, 5);
+  });
+
+  it('keeps failure counts independent for different emails and does not count success', async () => {
+    const authService = require('../src/services/authService');
+    const targets = [`parallel_a_${suffix}@example.com`, `parallel_b_${suffix}@example.com`];
+    await clearAuthTestState({ emails: targets });
+    await getPool().query(
+      'UPDATE users SET email_verified_at = NOW() WHERE email_normalized = $1',
+      [email.toLowerCase()]
+    );
+    const successfulLogin = await authService.login({ email, password: 'new-password-42', ip: '198.51.100.46' });
+    assert.equal(successfulLogin.ok, true);
+    const successFailures = await getPool().query(
+      `SELECT COUNT(*)::int AS count FROM login_attempts
+       WHERE email_normalized = $1 AND success = FALSE AND created_at >= NOW() - interval '15 minutes'`,
+      [email.toLowerCase()]
+    );
+    assert.equal(successFailures.rows[0].count, 0);
+    const results = await Promise.all(targets.map((target) => authService.login({
+      email: target,
+      password: 'wrong-password-parallel',
+      ip: '198.51.100.45',
+    })));
+    assert.ok(results.every((result) => result.code === 'INVALID_CREDENTIALS'));
+    const { rows } = await getPool().query(
+      `SELECT email_normalized, COUNT(*)::int AS count FROM login_attempts
+       WHERE email_normalized = ANY($1::text[]) AND success = FALSE
+       GROUP BY email_normalized ORDER BY email_normalized`,
+      [targets.map((target) => target.toLowerCase())]
+    );
+    assert.deepEqual(rows.map((row) => Number(row.count)), [1, 1]);
   });
 });

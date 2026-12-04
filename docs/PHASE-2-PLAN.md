@@ -41,7 +41,7 @@ Documento de registo da implementação da persistência PostgreSQL no Maps Lead
 
 - `DATABASE_URL` fornecido pelo serviço PostgreSQL do Render.
 - `SESSION_SECRET` obrigatório.
-- `TRUST_PROXY_HOPS` deve refletir a topologia real (tipicamente 1 atrás do proxy Render).
+- `TRUST_PROXY_HOPS` deve refletir a cadeia real de proxies validada pelo operador. Não assumir um valor do Render: confirmar a topologia e testar `req.ip` com acesso directo e através do proxy antes de configurar. O padrão é `0`.
 - Migrations: `npm run migrate` no deploy / release command.
 
 ## Testes

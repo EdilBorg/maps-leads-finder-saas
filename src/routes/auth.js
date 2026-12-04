@@ -90,6 +90,9 @@ router.post('/login', limitLogin, requireCsrf, async (req, res, next) => {
       ip: clientIp(req),
     });
     if (!result.ok) {
+      if (result.code === 'AUTH_BUSY' || result.code === 'AUTH_UNAVAILABLE') {
+        return res.status(503).json({ error: 'Serviço temporariamente indisponível. Tente novamente.' });
+      }
       if (result.code === 'RATE_LIMITED') {
         return res.status(429).json({ error: 'Demasiadas tentativas. Tente mais tarde.' });
       }

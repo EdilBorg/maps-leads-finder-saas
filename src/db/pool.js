@@ -11,7 +11,10 @@ let pool = null;
 
 function getPool() {
   if (!pool) {
-    const poolConfig = buildPoolConfig();
+    const poolConfig = {
+      ...buildPoolConfig(),
+      connectionTimeoutMillis: 5000,
+    };
     pool = new Pool(poolConfig);
 
     pool.on('error', (err) => {

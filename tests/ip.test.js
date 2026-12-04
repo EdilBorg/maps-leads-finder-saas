@@ -53,7 +53,7 @@ function request(app, { method = 'GET', path, body, headers = {} } = {}) {
 function loadAppWithTrust(hops) {
   process.env.TRUST_PROXY_HOPS = String(hops);
   process.env.ENABLE_TEST_ROUTES = '1';
-  if (process.env.NODE_ENV === 'production') process.env.NODE_ENV = 'test';
+  process.env.NODE_ENV = 'test';
   delete require.cache[require.resolve('../src/config/env')];
   delete require.cache[require.resolve('../src/app')];
   const { createApp } = require('../src/app');
@@ -97,6 +97,13 @@ describe('rate-limit keys use req.ip (TRUST_PROXY_HOPS=0)', () => {
     assert.equal(rateKey, `login:${ip}`);
   });
 
+  it('uses the socket IP for a direct request without forwarded headers', async () => {
+    const res = await request(app, { path: '/__test/rate-key' });
+    assert.equal(res.statusCode, 200);
+    assert.equal(res.json().ip, '127.0.0.1');
+    assert.equal(res.json().rateKey, 'login:127.0.0.1');
+  });
+
   it('rejects CSRF-less login even with spoofed XFF', async () => {
     const res = await request(app, {
       method: 'POST',
@@ -122,5 +129,15 @@ describe('TRUST_PROXY_HOPS=1 is not claimed as production-safe', () => {
     });
     assert.equal(res.statusCode, 200);
     assert.ok(res.json().rateKey.startsWith('login:'));
+  });
+
+  it('uses Express req.ip from a multi-value forwarded chain at the configured hop count', async () => {
+    const res = await request(app, {
+      path: '/__test/rate-key',
+      headers: { 'X-Forwarded-For': '203.0.113.50, 198.51.100.9' },
+    });
+    assert.equal(res.statusCode, 200);
+    assert.equal(res.json().ip, '198.51.100.9');
+    assert.equal(res.json().rateKey, 'login:198.51.100.9');
   });
 });
