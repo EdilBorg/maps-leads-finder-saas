@@ -24,6 +24,7 @@ describe('recovery concurrency PostgreSQL (C/D/E/H)', { skip: !RUN }, () => {
     assertSafeTestDatabase();
     const { getPool } = require('../src/db/pool');
     pool = getPool();
+    await require('./helpers/applyMigrationsOnce').applyMigrationsOnce(pool);
     ({
       acquireFreeSearchHold,
       bindHoldToSearch,
@@ -123,14 +124,17 @@ describe('recovery concurrency PostgreSQL (C/D/E/H)', { skip: !RUN }, () => {
           sourceProvider: 'test', externalId: 'd-1', raw: {},
         }],
         totals: { raw: 1, normalized: 1, afterDedup: 1, afterFilters: 1, returned: 1 },
-        _providers: [{ code: 'test', status: 'ok', count: 1 }],
+        _providers: [{
+          code: 'dataforseo', status: 'ok', count: 1, requestSent: true,
+          metrics: { requestSent: true, apiCalls: 1 },
+        }],
       });
 
       const out = await runAndPersist({
         userId,
         query: 'd-query',
         location: 'loc',
-        limit: 10,
+        limit: 100,
         executeSearchFn: mockEngine,
       });
 
@@ -160,8 +164,14 @@ describe('recovery concurrency PostgreSQL (C/D/E/H)', { skip: !RUN }, () => {
         'SELECT free_search_used, free_search_hold_token FROM users WHERE id=$1',
         [userId]
       );
-      assert.equal(u[0].free_search_used, true);
+      assert.equal(u[0].free_search_used, false, 'legacy lead hold must not be used by commercial search quotas');
       assert.equal(u[0].free_search_hold_token, null);
+      const { rows: commercial } = await pool.query(
+        `SELECT status, units FROM search_quota_holds WHERE user_id=$1 AND search_id=$2`,
+        [userId, out.searchId]
+      );
+      assert.equal(commercial[0].status, 'committed');
+      assert.equal(Number(commercial[0].units), 1);
 
       const cRecover = await pool.connect();
       try {
@@ -180,7 +190,7 @@ describe('recovery concurrency PostgreSQL (C/D/E/H)', { skip: !RUN }, () => {
         'SELECT free_search_used, free_search_hold_token FROM users WHERE id=$1',
         [userId]
       );
-      assert.equal(u2[0].free_search_used, true);
+      assert.equal(u2[0].free_search_used, false);
       assert.equal(u2[0].free_search_hold_token, null);
     } finally {
       await cleanupUser(userId);
@@ -208,7 +218,7 @@ describe('recovery concurrency PostgreSQL (C/D/E/H)', { skip: !RUN }, () => {
         userId,
         query: 'd-fail',
         location: 'loc',
-        limit: 10,
+        limit: 100,
         executeSearchFn: mockEngine,
       });
 

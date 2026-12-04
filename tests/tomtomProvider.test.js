@@ -5,87 +5,56 @@ const tomtom = require('../src/services/providers/tomtomProvider');
 const { withTimeout } = require('../src/services/providers/baseProvider');
 const { executeSearch } = require('../src/services/searchEngine');
 
-describe('tomtomProvider — URL construction', () => {
-  it('uses pure query when country is set (no blind concatenation)', () => {
-    const url = tomtom.buildSearchUrl({
-      key: 'testkey',
+describe('tomtomProvider — Discover request construction', () => {
+  it('keeps the search term separate from structured location and country filters', () => {
+    const body = tomtom.buildDiscoverBody({
       query: 'farmacia',
       location: 'Maputo, Moçambique',
       country: 'MZ',
       lat: -25.97,
       lng: 32.57,
-      pageSize: 50,
-      ofs: 0,
+      maxResults: 50,
     });
-    assert.match(url, /poiSearch\/farmacia\.json/);
-    assert.ok(!url.includes('Maputo'), 'location must not be in path when country/coords present');
-    assert.match(url, /countrySet=MZ/);
-    assert.match(url, /lat=-25\.97/);
-    assert.match(url, /lon=32\.57/);
-    assert.match(url, /radius=/);
+    assert.equal(body.query, 'farmacia');
+    assert.deepEqual(body.filters.countryCodesIso2, ['MZ']);
+    assert.deepEqual(body.origin.coordinates, [32.57, -25.97]);
+    assert.equal(body.maxResults, 50);
   });
 
-  it('falls back to query+location when no structured geo', () => {
-    const url = tomtom.buildSearchUrl({
-      key: 'testkey',
+  it('uses query plus location when coordinates are unavailable', () => {
+    const body = tomtom.buildDiscoverBody({
       query: 'farmacia',
       location: 'Lisboa',
       country: null,
       lat: NaN,
       lng: NaN,
-      pageSize: 20,
-      ofs: 0,
+      maxResults: 20,
     });
-    assert.match(url, /poiSearch\/farmacia%20Lisboa\.json/);
+    assert.equal(body.query, 'farmacia Lisboa');
+    assert.equal(body.origin, undefined);
   });
 
-  it('keeps city in query when country is set but coordinates are absent', () => {
-    const url = tomtom.buildSearchUrl({
-      key: 'testkey',
+  it('adds country filter without dropping location when coordinates are unavailable', () => {
+    const body = tomtom.buildDiscoverBody({
       query: 'farmacia',
       location: 'Maputo',
       country: 'MZ',
       lat: NaN,
       lng: NaN,
-      pageSize: 20,
-      ofs: 0,
+      maxResults: 20,
     });
-    assert.match(url, /poiSearch\/farmacia%20Maputo\.json/, 'city must remain in path');
-    assert.match(url, /countrySet=MZ/);
-    assert.ok(!/lat=/.test(url), 'no lat without coordinates');
+    assert.equal(body.query, 'farmacia Maputo');
+    assert.deepEqual(body.filters.countryCodesIso2, ['MZ']);
+    assert.equal(body.origin, undefined);
   });
 
-  it('uses pure query with coords even when location is present', () => {
-    const url = tomtom.buildSearchUrl({
-      key: 'testkey',
+  it('caps Discover results to the documented per-call maximum', () => {
+    const body = tomtom.buildDiscoverBody({
       query: 'farmacia',
       location: 'Maputo',
-      country: 'MZ',
-      lat: -25.97,
-      lng: 32.57,
-      pageSize: 20,
-      ofs: 0,
+      maxResults: 500,
     });
-    assert.match(url, /poiSearch\/farmacia\.json/);
-    assert.ok(!url.includes('Maputo'));
-    assert.match(url, /lat=-25\.97/);
-  });
-
-  it('supports Maputo / Beira / Nampula / Lisboa / Porto path patterns', () => {
-    for (const loc of ['Maputo', 'Beira', 'Nampula', 'Lisboa', 'Porto']) {
-      const url = tomtom.buildSearchUrl({
-        key: 'k',
-        query: 'restaurante',
-        location: loc,
-        country: loc === 'Lisboa' || loc === 'Porto' ? 'PT' : 'MZ',
-        lat: -25,
-        lng: 32,
-        pageSize: 10,
-        ofs: 0,
-      });
-      assert.match(url, /poiSearch\/restaurante\.json/);
-      assert.match(url, /countrySet=(MZ|PT)/);
-    }
+    assert.equal(body.maxResults, 100);
   });
 });
 
@@ -288,8 +257,9 @@ describe('executeSearch propagates geo context to TomTom', () => {
         lat: -25.97,
         lng: 32.57,
         limit: 100,
-        allowedProviders: ['tomtom'],
+        allowedProviders: ['dataforseo', 'tomtom'],
         providers: {
+          dataforseo: { code: 'dataforseo', search: async () => ({ status: 'empty', results: [] }) },
           tomtom: {
             code: 'tomtom',
             search: async (criteria) => {
@@ -316,8 +286,9 @@ describe('executeSearch propagates geo context to TomTom', () => {
         location: 'Lisboa',
         country: 'PT',
         limit: 100,
-        allowedProviders: ['tomtom'],
+        allowedProviders: ['dataforseo', 'tomtom'],
         providers: {
+          dataforseo: { code: 'dataforseo', search: async () => ({ status: 'empty', results: [] }) },
           tomtom: {
             code: 'tomtom',
             search: async (criteria) => {
@@ -340,8 +311,9 @@ describe('executeSearch propagates geo context to TomTom', () => {
         query: 'loja',
         location: 'Maputo, Moçambique',
         limit: 100,
-        allowedProviders: ['tomtom'],
+        allowedProviders: ['dataforseo', 'tomtom'],
         providers: {
+          dataforseo: { code: 'dataforseo', search: async () => ({ status: 'empty', results: [] }) },
           tomtom: {
             code: 'tomtom',
             search: async (criteria) => {

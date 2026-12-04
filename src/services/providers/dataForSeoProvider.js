@@ -18,7 +18,8 @@ const { toIso2Country } = require('./countryCodes');
 const CODE = 'dataforseo';
 const TASK_POST_URL = 'https://api.dataforseo.com/v3/serp/google/maps/task_post';
 const TASK_GET_BASE = 'https://api.dataforseo.com/v3/serp/google/maps/task_get/advanced/';
-const ALLOWED_DEPTHS = Object.freeze([100, 200, 300, 400, 500]);
+const DATAFORSEO_DEPTH = 700;
+const ALLOWED_DEPTHS = Object.freeze([DATAFORSEO_DEPTH]);
 const DEFAULT_POLL_INTERVAL_MS = 2500;
 const DEFAULT_MAX_POLL_MS = 180000;
 const DEFAULT_LANGUAGE = 'pt';
@@ -51,15 +52,14 @@ function resolveOnRemoteStarted(second) {
   return typeof second.onRemoteStarted === 'function' ? second.onRemoteStarted : null;
 }
 
-function normalizeDepth(limit) {
-  const n = parseInt(limit, 10);
-  return ALLOWED_DEPTHS.includes(n) ? n : 100;
+function normalizeDepth() {
+  return DATAFORSEO_DEPTH;
 }
 
 function buildTaskPayload(criteria) {
   const keyword = String(criteria.query || '').trim();
   const location = String(criteria.location || '').trim();
-  const depth = normalizeDepth(criteria.limit);
+  const depth = normalizeDepth(criteria.dataForSeoDepth);
   const language = process.env.DATAFORSEO_LANGUAGE || DEFAULT_LANGUAGE;
   const country = toIso2Country(criteria.country);
 
@@ -180,9 +180,18 @@ function extractItemsFromTaskResult(taskPayload) {
 }
 
 async function postTask(taskBody, signal) {
-  const res = await withTimeout(
-    (sig) =>
-      fetch(TASK_POST_URL, {
+  let requestAttempted = false;
+  let res;
+  try {
+    res = await withTimeout(
+      (sig) => {
+        if (sig && sig.aborted) {
+          const cancelled = new Error('DataForSEO task_post cancelled before request');
+          cancelled.code = 'CANCELLED';
+          throw cancelled;
+        }
+        requestAttempted = true;
+        return fetch(TASK_POST_URL, {
         method: 'POST',
         headers: {
           Authorization: basicAuthHeader(),
@@ -191,10 +200,18 @@ async function postTask(taskBody, signal) {
         },
         body: JSON.stringify([taskBody]),
         signal: sig,
-      }),
-    Math.max(DEFAULT_TIMEOUT_MS, 30000),
-    signal || CODE + '-post'
-  );
+        });
+      },
+      Math.max(DEFAULT_TIMEOUT_MS, 30000),
+      signal || CODE + '-post'
+    );
+  } catch (err) {
+    if (requestAttempted && err) {
+      err.requestSent = true;
+      err.requestUncertain = true;
+    }
+    throw err;
+  }
 
   if (!res.ok) {
     const text = await res.text().catch(() => '');
@@ -202,6 +219,8 @@ async function postTask(taskBody, signal) {
     err.code = res.status === 401 || res.status === 403 ? 'AUTH_ERROR' : 'HTTP_ERROR';
     err.httpStatus = res.status;
     err.details = text.slice(0, 300);
+    err.requestSent = true;
+    err.requestUncertain = false;
     throw err;
   }
 
@@ -211,6 +230,8 @@ async function postTask(taskBody, signal) {
   } catch (_) {
     const err = new Error('DataForSEO task_post response not JSON');
     err.code = 'INVALID_RESPONSE';
+    err.requestSent = true;
+    err.requestUncertain = true;
     throw err;
   }
 
@@ -218,6 +239,8 @@ async function postTask(taskBody, signal) {
     const err = new Error(data.status_message || 'DataForSEO task_post failed');
     err.code = 'API_ERROR';
     err.httpStatus = data.status_code;
+    err.requestSent = true;
+    err.requestUncertain = false;
     throw err;
   }
 
@@ -226,6 +249,8 @@ async function postTask(taskBody, signal) {
   if (!task) {
     const err = new Error('DataForSEO task_post returned no tasks');
     err.code = 'INVALID_RESPONSE';
+    err.requestSent = true;
+    err.requestUncertain = true;
     throw err;
   }
 
@@ -234,12 +259,16 @@ async function postTask(taskBody, signal) {
     const err = new Error(task.status_message || `DataForSEO task status ${task.status_code}`);
     err.code = 'API_ERROR';
     err.httpStatus = task.status_code;
+    err.requestSent = true;
+    err.requestUncertain = false;
     throw err;
   }
 
   if (!task.id) {
     const err = new Error('DataForSEO task_post missing task id');
     err.code = 'INVALID_RESPONSE';
+    err.requestSent = true;
+    err.requestUncertain = true;
     throw err;
   }
 
@@ -344,15 +373,15 @@ async function search(criteria, signalOrOpts) {
 
   const signal = resolveSignal(signalOrOpts);
   const onRemoteStarted = resolveOnRemoteStarted(signalOrOpts);
-  const depth = normalizeDepth(criteria.limit);
+  const depth = normalizeDepth(criteria.dataForSeoDepth);
   let postedCost = null;
+  let posted = false;
+  let taskId = criteria.existingTaskId ? String(criteria.existingTaskId) : null;
 
   try {
-    let taskId = criteria.existingTaskId ? String(criteria.existingTaskId) : null;
-    let posted = false;
-
     if (!taskId) {
       const payload = buildTaskPayload({ ...criteria, limit: depth });
+      if (onRemoteStarted) await onRemoteStarted({ providerCode: CODE, beforeSend: true });
       const post = await postTask(payload, signal);
       taskId = post.taskId;
       posted = true;
@@ -400,7 +429,32 @@ async function search(criteria, signalOrOpts) {
     });
   } catch (err) {
     if (err && (err.code === 'CANCELLED' || err.name === 'AbortError')) {
-      return errorResult('CANCELLED', 'DataForSEO search cancelled');
+      const out = errorResult('CANCELLED', 'DataForSEO search cancelled');
+      if (posted) {
+        out.requestSent = true;
+        out.pendingRemote = true;
+        out.externalRunId = taskId;
+        out.runId = taskId;
+        out.snapshotId = taskId;
+        out.metrics = {
+          rawCount: 0, apiCalls: 1, geocodeCalls: 0,
+          requestSent: true, pendingRemote: true, costMicroUsd:
+            postedCost != null ? Math.round(Number(postedCost) * 1_000_000) : null,
+          externalRunId: taskId, runId: taskId, snapshotId: taskId,
+        };
+      } else if (err.requestSent) {
+        out.requestSent = true;
+        out.pendingRemote = err.requestUncertain !== false;
+        out.metrics = {
+          rawCount: 0, apiCalls: 1, geocodeCalls: 0,
+          requestSent: true, pendingRemote: out.pendingRemote,
+        };
+      } else {
+        out.requestSent = false;
+        out.pendingRemote = false;
+        out.metrics = { rawCount: 0, apiCalls: 0, geocodeCalls: 0, requestSent: false, pendingRemote: false };
+      }
+      return out;
     }
     if (err && err.code === 'PROVIDER_TIMEOUT') {
       // Task was POSTed and billed — do NOT treat as zero-cost failure.
@@ -418,6 +472,7 @@ async function search(criteria, signalOrOpts) {
         snapshotId: taskId,
       });
       out.pendingRemote = true;
+      out.requestSent = true;
       out.externalRunId = taskId;
       out.runId = taskId;
       out.snapshotId = taskId;
@@ -441,6 +496,7 @@ async function search(criteria, signalOrOpts) {
         snapshotId: taskId,
       });
       out.pendingRemote = true;
+      out.requestSent = true;
       out.externalRunId = taskId;
       out.runId = taskId;
       out.snapshotId = taskId;
@@ -449,6 +505,7 @@ async function search(criteria, signalOrOpts) {
         apiCalls: 1,
         geocodeCalls: 0,
         pendingRemote: true,
+        requestSent: true,
         externalRunId: taskId,
         runId: taskId,
         snapshotId: taskId,
@@ -458,16 +515,49 @@ async function search(criteria, signalOrOpts) {
     if (err && err.code === 'AUTH_ERROR') {
       // Convert USD cost to micro-USD for internal ledger precision
       const costMicroUsd = postedCost != null ? Math.round(Number(postedCost) * 1_000_000) : null;
-      return errorResult('AUTH_ERROR', err.message || 'DataForSEO auth failed', {
+      const out = errorResult('AUTH_ERROR', err.message || 'DataForSEO auth failed', {
         httpStatus: err.httpStatus || 401,
         errorStage: 'auth',
         costMicroUsd, // <-- added: preserves real cost even on auth error
       });
+      if (posted) {
+        out.requestSent = true;
+        out.pendingRemote = true;
+        out.externalRunId = taskId;
+        out.runId = taskId;
+        out.snapshotId = taskId;
+        out.metrics = {
+          rawCount: 0, apiCalls: 1, geocodeCalls: 0,
+          requestSent: true, pendingRemote: true, costMicroUsd,
+          externalRunId: taskId, runId: taskId, snapshotId: taskId,
+        };
+      } else if (err.requestSent) {
+        out.requestSent = true;
+        out.metrics = { rawCount: 0, apiCalls: 1, geocodeCalls: 0, requestSent: true, costMicroUsd };
+      }
+      return out;
     }
-    return errorResult(err.code || 'PROVIDER_ERROR', err.message || 'dataforseo failed', {
+    if (err && err.requestSent) {
+      const out = errorResult(err.code || 'HTTP_ERROR', err.message || 'DataForSEO task_post failed', {
+        httpStatus: err.httpStatus || null,
+        errorStage: 'post',
+      });
+      out.requestSent = true;
+      out.pendingRemote = Boolean(err.requestUncertain);
+      out.metrics = {
+        rawCount: 0, apiCalls: 1, geocodeCalls: 0,
+        requestSent: true, pendingRemote: Boolean(err.requestUncertain),
+      };
+      return out;
+    }
+    const out = errorResult(err.code || 'PROVIDER_ERROR', err.message || 'dataforseo failed', {
       httpStatus: err.httpStatus || null,
-      errorStage: 'search',
+      errorStage: 'before_post',
     });
+    out.requestSent = false;
+    out.pendingRemote = false;
+    out.metrics = { rawCount: 0, apiCalls: 0, geocodeCalls: 0, requestSent: false, pendingRemote: false };
+    return out;
   }
 }
 
@@ -530,6 +620,7 @@ module.exports = {
   buildTaskPayload,
   normalizeDepth,
   ALLOWED_DEPTHS,
+  DATAFORSEO_DEPTH,
   postTask,
   getTaskResult,
 };
