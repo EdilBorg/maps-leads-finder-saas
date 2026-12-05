@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="pt-PT">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Operational administration for Mapleads SaaS">
+  <title>Mapleads Admin</title>
+  <link rel="stylesheet" href="/admin/css/admin.css">
+</head>
+<body>
+  <div class="admin-shell">
+    <aside class="admin-sidebar" id="admin-sidebar" aria-label="Navegação administrativa">
+      <div class="admin-brand"><div class="admin-brand-mark" aria-hidden="true">ML</div><div><strong>Mapleads</strong><span>Operational Signal Room</span></div></div>
+      <nav class="admin-nav" aria-label="Secções administrativas">
+        <span class="admin-nav-label">Operações</span>
+        <button class="admin-nav-item" type="button" data-route="overview"><span class="admin-nav-glyph" aria-hidden="true">◈</span>Overview</button>
+        <button class="admin-nav-item" type="button" data-route="interventions"><span class="admin-nav-glyph" aria-hidden="true">!</span>Interventions</button>
+        <span class="admin-nav-label">Configuração</span>
+        <button class="admin-nav-item" type="button" data-route="plans"><span class="admin-nav-glyph" aria-hidden="true">≡</span>Plans &amp; limits</button>
+        <button class="admin-nav-item" type="button" data-route="pricing"><span class="admin-nav-glyph" aria-hidden="true">¤</span>Provider pricing</button>
+        <button class="admin-nav-item" type="button" data-route="tomtom-quota"><span class="admin-nav-glyph" aria-hidden="true">⌁</span>TomTom quota</button>
+      </nav>
+      <div class="admin-sidebar-foot">Acesso protegido por sessão, role admin e email verificado.</div>
+    </aside>
+    <main class="admin-main">
+      <header class="admin-topbar">
+        <div class="admin-topbar-left"><button class="admin-mobile-toggle" id="admin-sidebar-toggle" type="button" aria-label="Abrir navegação" aria-controls="admin-sidebar" aria-expanded="false">☰</button><span class="admin-crumb">Mapleads / Admin</span><span aria-hidden="true">/</span><span id="admin-route-title" class="admin-route-title">Overview operacional</span></div>
+        <div class="admin-context"><span class="admin-dot" aria-hidden="true"></span><strong>Admin session</strong><span>Dados em tempo real</span></div>
+      </header>
+      <div class="admin-content">
+        <div class="admin-page-header"><div><p class="admin-eyebrow">Operational Signal Room</p><h1 id="admin-page-title" class="admin-page-title" tabindex="-1">Overview operacional</h1><p class="admin-page-sub">Decisões administrativas baseadas apenas nos contratos ativos do Mapleads.</p></div><button class="admin-button" id="admin-refresh" type="button">Atualizar dados</button></div>
+        <div id="admin-status" class="admin-status-region" role="status" aria-live="polite"></div>
+        <section class="admin-view" data-view="overview" aria-labelledby="admin-page-title">
+          <div id="overview-signals"></div>
+          <div class="admin-panel"><div class="admin-panel-header"><div><h2>Intervention queue</h2><p>Filas pendentes de TomTom e de recuperação de quota.</p></div><button class="admin-link" type="button" data-route="interventions">Abrir fila completa</button></div><div id="overview-queue"></div></div>
+        </section>
+        <section class="admin-view" data-view="interventions" aria-labelledby="admin-page-title" hidden>
+          <div class="admin-panel"><div class="admin-panel-header"><div><h2>Intervention queue</h2><p>Resolver apenas após validar evidência e estado atual.</p></div></div><div id="intervention-queue"></div></div>
+        </section>
+        <section class="admin-view" data-view="plans" aria-labelledby="admin-page-title" hidden><div id="plans-panel" class="admin-panel"></div></section>
+        <section class="admin-view" data-view="pricing" aria-labelledby="admin-page-title" hidden><div id="pricing-panel" class="admin-panel"></div></section>
+        <section class="admin-view" data-view="tomtom-quota" aria-labelledby="admin-page-title" hidden><div id="tomtom-quota-panel" class="admin-panel"></div></section>
+      </div>
+    </main>
+  </div>
+  <aside id="admin-inspector" class="admin-inspector" hidden aria-label="Detalhe da intervenção">
+    <div class="admin-inspector-backdrop" data-close-inspector></div>
+    <div class="admin-inspector-panel" role="dialog" aria-modal="true" aria-labelledby="admin-inspector-title"><div class="admin-inspector-header"><h2 id="admin-inspector-title">Detalhe operacional</h2><button type="button" class="admin-icon-button" id="admin-inspector-close" aria-label="Fechar detalhe">×</button></div><div id="admin-inspector-body"></div></div>
+  </aside>
+  <dialog id="resolution-dialog" class="admin-dialog" aria-labelledby="resolution-title">
+    <div class="admin-dialog-inner"><h2 id="resolution-title">Resolver intervenção</h2><p class="admin-dialog-sub">Esta ação atualiza quotas e o estado remoto. Confirma apenas com evidência verificável.</p>
+      <form id="resolution-form" class="admin-form-grid">
+        <div class="admin-field"><label for="resolution-action">Decisão</label><select id="resolution-action" required><option value="confirm_not_sent">Confirmar que não foi enviado</option><option value="confirm_sent">Confirmar que foi enviado</option></select></div>
+        <div class="admin-field"><label for="resolution-evidence-type">Tipo de evidência</label><select id="resolution-evidence-type" required><option value="provider_confirmation">Confirmação do provider</option><option value="request_trace">Trace do pedido</option><option value="operator_review">Revisão do operador</option></select></div>
+        <div class="admin-field"><label for="resolution-evidence">Evidência</label><textarea id="resolution-evidence" minlength="20" required placeholder="Descreve a evidência (mínimo 20 caracteres)."></textarea><small>A decisão será registada com esta evidência.</small></div>
+        <div id="tomtom-metrics" class="admin-form-grid" hidden><div class="admin-field"><label for="actual-results">Resultados reais</label><input id="actual-results" inputmode="numeric" type="number" min="0"></div><div class="admin-field"><label for="actual-cost">Custo real (micro-USD)</label><input id="actual-cost" inputmode="numeric" pattern="[0-9]+" type="text"></div></div>
+        <p id="resolution-feedback" class="admin-feedback" role="alert" aria-live="assertive"></p>
+        <div class="admin-dialog-actions"><button type="button" class="admin-button" id="resolution-cancel">Cancelar</button><button type="submit" class="admin-button admin-button-primary">Confirmar resolução</button></div>
+      </form>
+    </div>
+  </dialog>
+  <script src="/admin/js/admin-api.js"></script><script src="/admin/js/admin-components.js"></script><script src="/admin/js/admin-presenters.js"></script><script src="/admin/js/admin-dialog.js"></script><script src="/admin/js/admin-route.js"></script><script src="/admin/js/admin-app.js"></script>
+</body>
+</html>

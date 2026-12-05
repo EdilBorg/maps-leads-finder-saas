@@ -1,0 +1,342 @@
+{
+  "schema_version": "1.1",
+  "run_kind": "design-doc-to-ui",
+  "created_at": "2026-12-05T16:12:08+00:00",
+  "workflow": {
+    "concept_expansion_required": false,
+    "concept_expansion_source": "not_required"
+  },
+  "product_name": "Mapleads SaaS — Painel Administrativo",
+  "source": {
+    "type": "markdown",
+    "title": "Fase 8 — Painel Administrativo Mapleads",
+    "source_language": "pt-PT",
+    "source_hash": "6f4379b9ccd5f70a81cf911e92e532bef448bbc3d545517ed3386a42595949e2",
+    "path": "source/source.md"
+  },
+  "requested_output_language": "pt-PT",
+  "platforms": [
+    "web",
+    "pc",
+    "mobile",
+    "tablet"
+  ],
+  "limits": {
+    "max_active_subagents": 6
+  },
+  "prototype_policy": {
+    "framework": "react",
+    "requires_design_completion": true,
+    "requires_visual_parity_audit": true,
+    "visual_similarity_threshold": 0.8,
+    "allow_partial_prototype": false,
+    "partial_prototype_approval": null
+  },
+  "html_policy": {
+    "legacy_field": true,
+    "superseded_by": "prototype_policy",
+    "requires_design_completion": true,
+    "allow_partial_prototype": false,
+    "partial_prototype_approval": null
+  },
+  "companion_skills": {
+    "feishu_doc": {
+      "skill_name": "design-doc-to-ui-feishu-doc",
+      "required": true,
+      "loaded": false,
+      "path": "",
+      "status": "pending",
+      "blocker": ""
+    },
+    "figma_replica": {
+      "skill_name": "design-doc-to-ui-figma-replica",
+      "required": true,
+      "loaded": false,
+      "path": "",
+      "status": "pending",
+      "blocker": ""
+    },
+    "visual_audit": {
+      "skill_name": "design-doc-to-ui-visual-audit",
+      "required": true,
+      "loaded": false,
+      "path": "",
+      "status": "pending",
+      "blocker": ""
+    }
+  },
+  "delivery_channels": {
+    "feishu": {
+      "requested": false,
+      "status": "not_requested",
+      "audit_path": "qa/feishu-doc-audit.json"
+    },
+    "figma": {
+      "requested": false,
+      "status": "not_requested",
+      "audit_path": "qa/figma-replica-audit.json"
+    }
+  },
+  "directories": {
+    "source": "source",
+    "page_briefs": "page-briefs",
+    "style_samples": "style-samples",
+    "workers": "workers",
+    "design_images": "design-images",
+    "concept_demo": "concept-demo",
+    "prototype": "prototype",
+    "qa": "qa",
+    "figma_assets": "figma-assets"
+  },
+  "artifacts": {
+    "app_requirements_summary": "source/app-requirements-summary.json",
+    "raw_idea": "source/raw-idea.md",
+    "expanded_product_brief": "source/expanded-product-brief.md",
+    "interaction_concept_packet": "qa/interaction-concept-packet.md",
+    "interaction_concept_demo": "concept-demo",
+    "stage_approval_product_concept": "qa/stage-approval-product-concept.json",
+    "global_style_contract": "qa/global-style-contract.json",
+    "design_thinking_map": "qa/design-thinking-map.md",
+    "main_audit": "qa/main-audit.json",
+    "structured_design_doc": "qa/structured-design-doc.md",
+    "structured_design_doc_audit": "qa/structured-design-doc-audit.json",
+    "stage_approval_style": "qa/stage-approval-style.json",
+    "stage_approval_interaction_design": "qa/stage-approval-interaction-design.json",
+    "stage_approval_ai_design_images": "qa/stage-approval-ai-design-images.json",
+    "stage_approval_design_doc": "qa/stage-approval-design-doc.json",
+    "stage_approval_feishu_doc": "qa/stage-approval-feishu-doc.json",
+    "validation_report": "qa/validation-report.json",
+    "companion_skill_report": "qa/companion-skill-report.json",
+    "visual_parity_audit": "qa/visual-parity-audit.json",
+    "feishu_doc_audit": "qa/feishu-doc-audit.json",
+    "feishu_doc_content_audit": "qa/feishu-doc-content-audit.json",
+    "figma_replica_audit": "qa/figma-replica-audit.json",
+    "figma_worker_result": "qa/figma-worker-result.json",
+    "figma_page_worker_results_dir": "qa/figma-page-workers",
+    "figma_asset_manifest": "figma-assets/asset-manifest.json",
+    "prototype_data": "prototype/src/prototype-data.js",
+    "prototype_data_report": "prototype/prototype-data-report.json",
+    "react_scaffold_audit": "prototype/qa/react-scaffold-audit.json",
+    "react_page_worker_results_dir": "prototype/qa/react-page-workers",
+    "react_page_worker_registry": "prototype/qa/react-page-worker-registry.json",
+    "react_navigation_audit": "prototype/qa/react-navigation-audit.json",
+    "react_usability_audit": "prototype/qa/react-usability-audit.json",
+    "react_worker_result": "prototype/qa/react-worker-result.json",
+    "react_interaction_audit": "prototype/qa/react-interaction-audit.json",
+    "figma_scaffold_audit": "qa/figma-scaffold-audit.json",
+    "figma_page_worker_registry": "qa/figma-page-worker-registry.json",
+    "figma_prototype_link_plan": "qa/figma-prototype-link-plan.json",
+    "figma_integration_audit": "qa/figma-integration-audit.json",
+    "revision_plan": "qa/revision-plan.json",
+    "revision_subagent_registry": "qa/revision-subagent-registry.json"
+  },
+  "phase_status": {
+    "concept_expansion_required": false,
+    "expanded_product_brief_ready": false,
+    "product_concept_user_approved": false,
+    "app_requirements_summary_ready": true,
+    "page_inventory_ready": true,
+    "style_contract_locked": false,
+    "all_page_briefs_ready": false,
+    "all_required_designs_approved": false,
+    "main_audit_passed": false,
+    "structured_design_doc_ready": false,
+    "structured_design_doc_quality_passed": false,
+    "style_user_approved": false,
+    "interaction_design_user_approved": false,
+    "ai_design_images_user_approved": false,
+    "design_doc_user_approved": false,
+    "feishu_doc_user_approved": false,
+    "feishu_doc_content_verified": false,
+    "react_allowed": false,
+    "html_allowed": false,
+    "prototype_data_ready": false,
+    "react_scaffold_passed": false,
+    "react_page_workers_passed": false,
+    "react_page_worker_registry_passed": false,
+    "react_navigation_audit_passed": false,
+    "react_usability_audit_passed": false,
+    "react_worker_passed": false,
+    "react_interaction_audit_passed": false,
+    "global_navigation_passed": false,
+    "react_scroll_behavior_passed": false,
+    "react_demo_page_switcher_passed": false,
+    "figma_scaffold_passed": false,
+    "figma_page_workers_passed": false,
+    "figma_page_worker_registry_passed": false,
+    "figma_worker_passed": false,
+    "figma_prototype_link_plan_passed": false,
+    "figma_integration_audit_passed": false,
+    "figma_global_prototype_links_passed": false,
+    "revision_plan_passed": false,
+    "revision_subagent_registry_passed": false,
+    "visual_parity_passed": false,
+    "delivery_passed": false
+  },
+  "active_subagents": [],
+  "subagent_batches": [],
+  "page_inventory": [
+    {
+      "page_id": "ADM-01",
+      "page_name": "Overview operacional",
+      "endpoint": "web",
+      "priority": "must",
+      "required_for_delivery": true,
+      "source_evidence": [],
+      "source_summary": "",
+      "deferred_status": "not_deferred",
+      "deferred_reason": "",
+      "route": "/admin",
+      "status": "pending",
+      "artifacts": {
+        "brief_path": "page-briefs/ADM-01.json",
+        "worker_dir": "workers/ADM-01",
+        "design_image_target": "design-images/ADM-01.png"
+      }
+    },
+    {
+      "page_id": "ADM-02",
+      "page_name": "Interventions",
+      "endpoint": "web",
+      "priority": "must",
+      "required_for_delivery": true,
+      "source_evidence": [],
+      "source_summary": "",
+      "deferred_status": "not_deferred",
+      "deferred_reason": "",
+      "route": "/admin/interventions",
+      "status": "pending",
+      "artifacts": {
+        "brief_path": "page-briefs/ADM-02.json",
+        "worker_dir": "workers/ADM-02",
+        "design_image_target": "design-images/ADM-02.png"
+      }
+    },
+    {
+      "page_id": "ADM-03",
+      "page_name": "Plans & limits",
+      "endpoint": "web",
+      "priority": "must",
+      "required_for_delivery": true,
+      "source_evidence": [],
+      "source_summary": "",
+      "deferred_status": "not_deferred",
+      "deferred_reason": "",
+      "route": "/admin/plans",
+      "status": "pending",
+      "artifacts": {
+        "brief_path": "page-briefs/ADM-03.json",
+        "worker_dir": "workers/ADM-03",
+        "design_image_target": "design-images/ADM-03.png"
+      }
+    },
+    {
+      "page_id": "ADM-04",
+      "page_name": "Provider pricing",
+      "endpoint": "web",
+      "priority": "must",
+      "required_for_delivery": true,
+      "source_evidence": [],
+      "source_summary": "",
+      "deferred_status": "not_deferred",
+      "deferred_reason": "",
+      "route": "/admin/provider-pricing",
+      "status": "pending",
+      "artifacts": {
+        "brief_path": "page-briefs/ADM-04.json",
+        "worker_dir": "workers/ADM-04",
+        "design_image_target": "design-images/ADM-04.png"
+      }
+    },
+    {
+      "page_id": "ADM-05",
+      "page_name": "TomTom quota",
+      "endpoint": "web",
+      "priority": "must",
+      "required_for_delivery": true,
+      "source_evidence": [],
+      "source_summary": "",
+      "deferred_status": "not_deferred",
+      "deferred_reason": "",
+      "route": "/admin/tomtom-quota",
+      "status": "pending",
+      "artifacts": {
+        "brief_path": "page-briefs/ADM-05.json",
+        "worker_dir": "workers/ADM-05",
+        "design_image_target": "design-images/ADM-05.png"
+      }
+    },
+    {
+      "page_id": "ADM-06",
+      "page_name": "Usage & subscriptions",
+      "endpoint": "web",
+      "priority": "should",
+      "required_for_delivery": false,
+      "source_evidence": [],
+      "source_summary": "",
+      "deferred_status": "blocked",
+      "deferred_reason": "Não existe endpoint de descoberta de utilizador.",
+      "route": "/admin/usage",
+      "status": "pending",
+      "artifacts": {
+        "brief_path": "page-briefs/ADM-06.json",
+        "worker_dir": "workers/ADM-06",
+        "design_image_target": "design-images/ADM-06.png"
+      }
+    },
+    {
+      "page_id": "ADM-07",
+      "page_name": "Users",
+      "endpoint": "web",
+      "priority": "should",
+      "required_for_delivery": false,
+      "source_evidence": [],
+      "source_summary": "",
+      "deferred_status": "blocked",
+      "deferred_reason": "Não existe API administrativa de utilizadores.",
+      "route": "/admin/users",
+      "status": "pending",
+      "artifacts": {
+        "brief_path": "page-briefs/ADM-07.json",
+        "worker_dir": "workers/ADM-07",
+        "design_image_target": "design-images/ADM-07.png"
+      }
+    },
+    {
+      "page_id": "ADM-08",
+      "page_name": "Audit log",
+      "endpoint": "web",
+      "priority": "should",
+      "required_for_delivery": false,
+      "source_evidence": [],
+      "source_summary": "",
+      "deferred_status": "blocked",
+      "deferred_reason": "Não existe endpoint de leitura de auditoria.",
+      "route": "/admin/audit",
+      "status": "pending",
+      "artifacts": {
+        "brief_path": "page-briefs/ADM-08.json",
+        "worker_dir": "workers/ADM-08",
+        "design_image_target": "design-images/ADM-08.png"
+      }
+    },
+    {
+      "page_id": "ADM-09",
+      "page_name": "Payments",
+      "endpoint": "web",
+      "priority": "optional",
+      "required_for_delivery": false,
+      "source_evidence": [],
+      "source_summary": "",
+      "deferred_status": "blocked",
+      "deferred_reason": "Não existe contrato de pagamentos admin.",
+      "route": "/admin/payments",
+      "status": "pending",
+      "artifacts": {
+        "brief_path": "page-briefs/ADM-09.json",
+        "worker_dir": "workers/ADM-09",
+        "design_image_target": "design-images/ADM-09.png"
+      }
+    }
+  ]
+}

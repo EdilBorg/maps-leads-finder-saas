@@ -1,0 +1,35 @@
+{
+  "product_name": "Mapleads SaaS — Painel Administrativo",
+  "source_language": "pt-PT",
+  "requested_output_language": "pt-PT",
+  "target_users": ["Administrador autenticado e com email verificado"],
+  "problem_statement": "O backend possui operações administrativas reais, mas não existe uma superfície frontend administrativa; a nova UI deve tornar operações e limites claros sem inventar APIs ou métricas.",
+  "core_scenarios": [
+    "Resolver uma intervenção TomTom ou de quota de pesquisa com evidência.",
+    "Consultar e editar planos e limites por provider.",
+    "Consultar e versionar pricing de providers.",
+    "Consultar e alterar a quota global TomTom.",
+    "Consultar usage ou gerir subscrições quando existir um userId obtido por contrato autorizado."
+  ],
+  "non_goals": ["Gestão de utilizadores sem endpoint", "Aprovação de pagamentos", "KPIs globais inventados", "Auditoria consultável sem API"],
+  "page_inventory": [
+    {"page_id":"ADM-01","page_name":"Overview operacional","route":"/admin","priority":"must","required_for_delivery":true,"deferred_status":"not_deferred"},
+    {"page_id":"ADM-02","page_name":"Interventions","route":"/admin/interventions","priority":"must","required_for_delivery":true,"deferred_status":"not_deferred"},
+    {"page_id":"ADM-03","page_name":"Plans & limits","route":"/admin/plans","priority":"must","required_for_delivery":true,"deferred_status":"not_deferred"},
+    {"page_id":"ADM-04","page_name":"Provider pricing","route":"/admin/provider-pricing","priority":"must","required_for_delivery":true,"deferred_status":"not_deferred"},
+    {"page_id":"ADM-05","page_name":"TomTom quota","route":"/admin/tomtom-quota","priority":"must","required_for_delivery":true,"deferred_status":"not_deferred"},
+    {"page_id":"ADM-06","page_name":"Usage & subscriptions","route":"/admin/usage","priority":"should","required_for_delivery":false,"deferred_status":"blocked","deferred_reason":"Não existe endpoint de descoberta de utilizador."},
+    {"page_id":"ADM-07","page_name":"Users","route":"/admin/users","priority":"should","required_for_delivery":false,"deferred_status":"blocked","deferred_reason":"Não existe API administrativa de utilizadores."},
+    {"page_id":"ADM-08","page_name":"Audit log","route":"/admin/audit","priority":"should","required_for_delivery":false,"deferred_status":"blocked","deferred_reason":"Não existe endpoint de leitura de auditoria."},
+    {"page_id":"ADM-09","page_name":"Payments","route":"/admin/payments","priority":"optional","required_for_delivery":false,"deferred_status":"blocked","deferred_reason":"Não existe contrato de pagamentos admin; o fluxo efetivo usa gateway/webhook."}
+  ],
+  "visual_style_signals": [
+    {"signal":"dark professional responsive UI","source_evidence":"SPECIFICATION.md 3.3","signal_type":"explicit_style_type","strength":"explicit","priority":"high"},
+    {"signal":"Linear-inspired midnight precision tokens","source_evidence":"DESIGN.md e public/css/tokens.css","signal_type":"benchmark_app","strength":"strong","priority":"high"},
+    {"signal":"Operational workflow-first admin workspace","source_evidence":"rotas reais de intervenções, planos, pricing e quota","signal_type":"inferred_mood","strength":"strong","priority":"high"},
+    {"signal":"No fabricated metrics or unsupported APIs","source_evidence":"auditoria Fase 8","signal_type":"visual_dont","strength":"explicit","priority":"high"}
+  ],
+  "platforms": ["web", "pc", "mobile", "tablet"],
+  "assumptions": ["A primeira entrega pode usar uma rota HTML admin dedicada sem dependência de framework."],
+  "unknowns": ["Escolha final de direção visual", "necessidade de dashboard agregado", "política de utilizadores/auditoria/pagamentos", "catálogo definitivo de providers"]
+}

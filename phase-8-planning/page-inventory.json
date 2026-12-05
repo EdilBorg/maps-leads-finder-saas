@@ -1,0 +1,11 @@
+[
+  {"page_id":"ADM-01","page_name":"Overview operacional","route":"/admin","priority":"must","required_for_delivery":true,"deferred_status":"not_deferred"},
+  {"page_id":"ADM-02","page_name":"Interventions","route":"/admin/interventions","priority":"must","required_for_delivery":true,"deferred_status":"not_deferred"},
+  {"page_id":"ADM-03","page_name":"Plans & limits","route":"/admin/plans","priority":"must","required_for_delivery":true,"deferred_status":"not_deferred"},
+  {"page_id":"ADM-04","page_name":"Provider pricing","route":"/admin/provider-pricing","priority":"must","required_for_delivery":true,"deferred_status":"not_deferred"},
+  {"page_id":"ADM-05","page_name":"TomTom quota","route":"/admin/tomtom-quota","priority":"must","required_for_delivery":true,"deferred_status":"not_deferred"},
+  {"page_id":"ADM-06","page_name":"Usage & subscriptions","route":"/admin/usage","priority":"should","required_for_delivery":false,"deferred_status":"blocked","deferred_reason":"Não existe endpoint de descoberta de utilizador."},
+  {"page_id":"ADM-07","page_name":"Users","route":"/admin/users","priority":"should","required_for_delivery":false,"deferred_status":"blocked","deferred_reason":"Não existe API administrativa de utilizadores."},
+  {"page_id":"ADM-08","page_name":"Audit log","route":"/admin/audit","priority":"should","required_for_delivery":false,"deferred_status":"blocked","deferred_reason":"Não existe endpoint de leitura de auditoria."},
+  {"page_id":"ADM-09","page_name":"Payments","route":"/admin/payments","priority":"optional","required_for_delivery":false,"deferred_status":"blocked","deferred_reason":"Não existe contrato de pagamentos admin."}
+]

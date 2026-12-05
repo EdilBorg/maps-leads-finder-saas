@@ -1,0 +1,40 @@
+{
+  "page_id": "ADM-03",
+  "page_name": "Plans & limits",
+  "source_page_ref": "Plans & limits",
+  "output_language": "pt-PT",
+  "endpoint": "web",
+  "target_resolution": "",
+  "priority": "must",
+  "required_for_delivery": true,
+  "purpose": "Represent the Plans & limits requirements from the source document.",
+  "entry_points": [],
+  "next_actions": [],
+  "route_targets": [],
+  "required_components": [],
+  "visible_copy": [],
+  "data_examples": [],
+  "layout": {
+    "navigation": "",
+    "primary_regions": [],
+    "content_hierarchy": [],
+    "responsive_notes": ""
+  },
+  "prototype_interactions": [],
+  "interactions": [],
+  "states": [
+    "default"
+  ],
+  "state_requirements": [
+    {
+      "state": "default",
+      "required": true,
+      "description": "Default page state required for design and React prototype coverage."
+    }
+  ],
+  "assets": [],
+  "style_constraints": [],
+  "negative_constraints": [],
+  "acceptance_criteria": [],
+  "open_questions": []
+}
