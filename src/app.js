@@ -93,12 +93,33 @@ function createApp(options = {}) {
     return next();
   }
 
+  function gateAdmin(req, res, next) {
+    if (!req.session || !req.session.userId) {
+      return res.redirect(302, '/pages/login.html');
+    }
+    if (!req.user || req.user.role !== 'admin') {
+      return res.status(403).send('Acesso negado.');
+    }
+    if (!req.user.emailVerified) {
+      return res.redirect(302, '/pages/check-email.html');
+    }
+    return next();
+  }
+
   app.get('/', gateDashboard, (req, res) => {
     res.sendFile(path.join(__dirname, '..', 'public', 'index.html'));
   });
 
   app.get('/index.html', gateDashboard, (req, res) => {
     res.sendFile(path.join(__dirname, '..', 'public', 'index.html'));
+  });
+
+  app.get(['/admin', '/admin/'], gateAdmin, (req, res) => {
+    res.sendFile(path.join(__dirname, '..', 'public', 'admin', 'index.html'));
+  });
+
+  app.get('/admin/index.html', gateAdmin, (req, res) => {
+    res.sendFile(path.join(__dirname, '..', 'public', 'admin', 'index.html'));
   });
 
   app.use(

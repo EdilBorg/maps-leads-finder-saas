@@ -1,0 +1,193 @@
+{
+  "product_name": "Mapleads SaaS — Painel Administrativo",
+  "source_language": "pt-PT",
+  "requested_output_language": "pt-PT",
+  "workflow": {
+    "concept_expansion_required": false,
+    "concept_expansion_source": "not_required"
+  },
+  "page_inventory": [
+    {
+      "page_id": "ADM-01",
+      "page_name": "Overview operacional",
+      "endpoint": "web",
+      "priority": "must",
+      "required_for_delivery": true,
+      "source_evidence": [],
+      "source_summary": "",
+      "deferred_status": "not_deferred",
+      "deferred_reason": "",
+      "route": "/admin",
+      "status": "pending",
+      "artifacts": {
+        "brief_path": "page-briefs/ADM-01.json",
+        "worker_dir": "workers/ADM-01",
+        "design_image_target": "design-images/ADM-01.png"
+      }
+    },
+    {
+      "page_id": "ADM-02",
+      "page_name": "Interventions",
+      "endpoint": "web",
+      "priority": "must",
+      "required_for_delivery": true,
+      "source_evidence": [],
+      "source_summary": "",
+      "deferred_status": "not_deferred",
+      "deferred_reason": "",
+      "route": "/admin/interventions",
+      "status": "pending",
+      "artifacts": {
+        "brief_path": "page-briefs/ADM-02.json",
+        "worker_dir": "workers/ADM-02",
+        "design_image_target": "design-images/ADM-02.png"
+      }
+    },
+    {
+      "page_id": "ADM-03",
+      "page_name": "Plans & limits",
+      "endpoint": "web",
+      "priority": "must",
+      "required_for_delivery": true,
+      "source_evidence": [],
+      "source_summary": "",
+      "deferred_status": "not_deferred",
+      "deferred_reason": "",
+      "route": "/admin/plans",
+      "status": "pending",
+      "artifacts": {
+        "brief_path": "page-briefs/ADM-03.json",
+        "worker_dir": "workers/ADM-03",
+        "design_image_target": "design-images/ADM-03.png"
+      }
+    },
+    {
+      "page_id": "ADM-04",
+      "page_name": "Provider pricing",
+      "endpoint": "web",
+      "priority": "must",
+      "required_for_delivery": true,
+      "source_evidence": [],
+      "source_summary": "",
+      "deferred_status": "not_deferred",
+      "deferred_reason": "",
+      "route": "/admin/provider-pricing",
+      "status": "pending",
+      "artifacts": {
+        "brief_path": "page-briefs/ADM-04.json",
+        "worker_dir": "workers/ADM-04",
+        "design_image_target": "design-images/ADM-04.png"
+      }
+    },
+    {
+      "page_id": "ADM-05",
+      "page_name": "TomTom quota",
+      "endpoint": "web",
+      "priority": "must",
+      "required_for_delivery": true,
+      "source_evidence": [],
+      "source_summary": "",
+      "deferred_status": "not_deferred",
+      "deferred_reason": "",
+      "route": "/admin/tomtom-quota",
+      "status": "pending",
+      "artifacts": {
+        "brief_path": "page-briefs/ADM-05.json",
+        "worker_dir": "workers/ADM-05",
+        "design_image_target": "design-images/ADM-05.png"
+      }
+    },
+    {
+      "page_id": "ADM-06",
+      "page_name": "Usage & subscriptions",
+      "endpoint": "web",
+      "priority": "should",
+      "required_for_delivery": false,
+      "source_evidence": [],
+      "source_summary": "",
+      "deferred_status": "blocked",
+      "deferred_reason": "Não existe endpoint de descoberta de utilizador.",
+      "route": "/admin/usage",
+      "status": "pending",
+      "artifacts": {
+        "brief_path": "page-briefs/ADM-06.json",
+        "worker_dir": "workers/ADM-06",
+        "design_image_target": "design-images/ADM-06.png"
+      }
+    },
+    {
+      "page_id": "ADM-07",
+      "page_name": "Users",
+      "endpoint": "web",
+      "priority": "should",
+      "required_for_delivery": false,
+      "source_evidence": [],
+      "source_summary": "",
+      "deferred_status": "blocked",
+      "deferred_reason": "Não existe API administrativa de utilizadores.",
+      "route": "/admin/users",
+      "status": "pending",
+      "artifacts": {
+        "brief_path": "page-briefs/ADM-07.json",
+        "worker_dir": "workers/ADM-07",
+        "design_image_target": "design-images/ADM-07.png"
+      }
+    },
+    {
+      "page_id": "ADM-08",
+      "page_name": "Audit log",
+      "endpoint": "web",
+      "priority": "should",
+      "required_for_delivery": false,
+      "source_evidence": [],
+      "source_summary": "",
+      "deferred_status": "blocked",
+      "deferred_reason": "Não existe endpoint de leitura de auditoria.",
+      "route": "/admin/audit",
+      "status": "pending",
+      "artifacts": {
+        "brief_path": "page-briefs/ADM-08.json",
+        "worker_dir": "workers/ADM-08",
+        "design_image_target": "design-images/ADM-08.png"
+      }
+    },
+    {
+      "page_id": "ADM-09",
+      "page_name": "Payments",
+      "endpoint": "web",
+      "priority": "optional",
+      "required_for_delivery": false,
+      "source_evidence": [],
+      "source_summary": "",
+      "deferred_status": "blocked",
+      "deferred_reason": "Não existe contrato de pagamentos admin.",
+      "route": "/admin/payments",
+      "status": "pending",
+      "artifacts": {
+        "brief_path": "page-briefs/ADM-09.json",
+        "worker_dir": "workers/ADM-09",
+        "design_image_target": "design-images/ADM-09.png"
+      }
+    }
+  ],
+  "delivery_channels": {
+    "feishu": {
+      "requested": false,
+      "status": "not_requested",
+      "audit_path": "qa/feishu-doc-audit.json"
+    },
+    "figma": {
+      "requested": false,
+      "status": "not_requested",
+      "audit_path": "qa/figma-replica-audit.json"
+    }
+  },
+  "prototype_policy": {
+    "framework": "react",
+    "requires_design_completion": true,
+    "requires_visual_parity_audit": true,
+    "visual_similarity_threshold": 0.8,
+    "allow_partial_prototype": false,
+    "partial_prototype_approval": null
+  }
+}

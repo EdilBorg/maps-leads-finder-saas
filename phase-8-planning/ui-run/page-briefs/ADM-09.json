@@ -1,0 +1,40 @@
+{
+  "page_id": "ADM-09",
+  "page_name": "Payments",
+  "source_page_ref": "Payments",
+  "output_language": "pt-PT",
+  "endpoint": "web",
+  "target_resolution": "",
+  "priority": "optional",
+  "required_for_delivery": false,
+  "purpose": "Represent the Payments requirements from the source document.",
+  "entry_points": [],
+  "next_actions": [],
+  "route_targets": [],
+  "required_components": [],
+  "visible_copy": [],
+  "data_examples": [],
+  "layout": {
+    "navigation": "",
+    "primary_regions": [],
+    "content_hierarchy": [],
+    "responsive_notes": ""
+  },
+  "prototype_interactions": [],
+  "interactions": [],
+  "states": [
+    "default"
+  ],
+  "state_requirements": [
+    {
+      "state": "default",
+      "required": true,
+      "description": "Default page state required for design and React prototype coverage."
+    }
+  ],
+  "assets": [],
+  "style_constraints": [],
+  "negative_constraints": [],
+  "acceptance_criteria": [],
+  "open_questions": []
+}
