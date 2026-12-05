@@ -95,6 +95,12 @@ button { cursor: pointer; }
 .admin-dialog h2 { margin: 0; color: var(--color-paper); font-size: 18px; font-weight: 510; }
 .admin-dialog-sub { margin: 5px 0 20px; color: var(--color-fog); font-size: 13px; }
 .admin-form-grid { display: grid; gap: 14px; }
+.admin-editor { padding: 18px 20px; border-top: 1px solid var(--color-graphite); background: rgba(22,23,24,.42); }
+.admin-editor h3 { margin: 0 0 16px; color: var(--color-paper); font-size: 15px; font-weight: 510; }
+.admin-form-columns { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+.admin-checkbox { display: flex; align-items: center; gap: 8px; color: var(--color-mist); font-size: 12px; }
+.admin-field-help { margin: 0; color: var(--color-fog); font-size: 11px; }
+.admin-field input:invalid, .admin-field textarea:invalid { border-color: rgba(235,87,87,.45); }
 .admin-field { display: grid; gap: 6px; }
 .admin-field label { color: var(--color-mist); font-size: 12px; font-weight: 510; }
 .admin-field input, .admin-field select, .admin-field textarea { width: 100%; padding: 9px 10px; border: 1px solid var(--color-graphite); border-radius: 6px; background: var(--surface-elevated); color: var(--color-mist); }
@@ -118,4 +124,5 @@ button { cursor: pointer; }
   .admin-panel-header { padding: 16px; }
   .admin-table { min-width: 690px; }
   .admin-inspector-panel { width: 100%; top: auto; bottom: 0; height: min(86vh, 680px); border-left: 0; border-top: 1px solid var(--color-graphite); border-radius: 12px 12px 0 0; }
+  .admin-form-columns { grid-template-columns: 1fr; }
 }

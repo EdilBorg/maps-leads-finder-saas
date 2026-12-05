@@ -2,9 +2,10 @@
   const api = root.MapleadsAdminApi.createAdminApi();
   const ui = root.MapleadsAdminComponents;
   const presenters = root.MapleadsAdminPresenters;
+  const plansModule = root.MapleadsAdminPlans;
   const dialogTools = root.MapleadsAdminDialog;
   const routeTools = root.MapleadsAdminRoute;
-  const state = { route: '', selected: null, inspectorReturnFocus: null, interventions: [], loaded: {} };
+  const state = { route: '', selected: null, inspectorReturnFocus: null, interventions: [], loaded: {}, plansController: null };
   const $ = (selector, scope = document) => scope.querySelector(selector);
   const $$ = (selector, scope = document) => Array.from(scope.querySelectorAll(selector));
 
@@ -172,10 +173,18 @@
     setPanel(`${route}-panel`, ui.inlineState('blocked', `${labels[route]} — Parte 2`, 'A navegação está preparada, mas esta funcionalidade pertence à Parte 2.'));
   }
 
+  async function loadPlans() {
+    if (!plansModule) { setPanel('plans-panel', ui.inlineState('error', 'Plans & limits indisponível', 'O módulo administrativo não foi carregado.')); return; }
+    if (!state.plansController) state.plansController = plansModule.createController({ api, rootElement: $('#plans-panel'), onStatus: setStatus });
+    const result = await state.plansController.mount();
+    state.loaded.plans = result !== null;
+  }
+
   async function loadRoute(route) {
     if (route === 'overview') return loadOverview();
     if (route === 'interventions') return loadInterventions();
-    if (['plans', 'pricing', 'tomtom-quota'].includes(route)) return renderBlocked(route);
+    if (route === 'plans') return loadPlans();
+    if (['pricing', 'tomtom-quota'].includes(route)) return renderBlocked(route);
   }
 
   // Reserved for Part 2: existing pricing and quota mutation contracts are intentionally not called here.
