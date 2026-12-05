@@ -116,9 +116,11 @@ describe('frontend account UI contract', () => {
   it('dashboard recent searches use table-wrap and min-width class', () => {
     const js = fs.readFileSync(path.join(root, 'public/js/app.js'), 'utf8');
     const css = fs.readFileSync(path.join(root, 'public/css/main.css'), 'utf8');
+    const navigation = fs.readFileSync(path.join(root, 'public/js/navigationState.js'), 'utf8');
     assert.match(js, /table-wrap table-wrap-dashboard/);
     assert.match(js, /data table-dashboard/);
-    assert.match(js, /openSearch\(item\.id\)/);
+    assert.match(js, /createSearchOpenButton\(\s*document,\s*item,\s*openSearch,/);
+    assert.match(navigation, /openSearch\(item\.id\)/);
     assert.match(css, /table-wrap-dashboard[\s\S]*min-width:\s*720px/);
   });
 });
