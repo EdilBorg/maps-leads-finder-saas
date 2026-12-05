@@ -10,13 +10,17 @@
   }
 
   function quotaLabel(quota) {
-    if (!quota || typeof quota !== 'object' || !Object.prototype.hasOwnProperty.call(quota, 'maxCallsPerPeriod')) {
-      return { value: '—', detail: 'Não configurada ou indisponível' };
-    }
+    if (!quota || typeof quota !== 'object' || !Object.prototype.hasOwnProperty.call(quota, 'maxCallsPerPeriod')) return { value: '—', detail: 'Configuração indisponível' };
+    if (quota.configError) return { value: 'Erro de consulta', detail: 'Não foi possível consultar a configuração da quota.' };
+    if (quota.invalidConfig) return { value: 'Configuração inválida', detail: 'A quota foi rejeitada por configuração inválida.' };
     const max = quota.maxCallsPerPeriod;
+    if (max !== null && (!Number.isInteger(max) || max < 0)) return { value: '—', detail: 'Configuração indisponível' };
+    if (quota.periodMode === 'calendar_month_utc') return { value: max === null ? 'Ilimitada' : escapeHtml(max), detail: 'Mês civil UTC' };
+    if (quota.periodMode === 'fixed_days' && (!Number.isInteger(quota.periodDays) || quota.periodDays < 1)) return { value: '—', detail: 'Configuração indisponível' };
     if (max === null) return { value: 'Ilimitada', detail: quota.periodDays == null ? 'Sem limite de chamadas' : `Período: ${escapeHtml(quota.periodDays)} dias` };
-    if (Number.isInteger(max) && max >= 0) return { value: escapeHtml(max), detail: quota.periodDays == null ? 'Período não disponível' : `Período: ${escapeHtml(quota.periodDays)} dias` };
-    return { value: '—', detail: 'Configuração inválida ou indisponível' };
+    if (quota.periodDays == null) return { value: escapeHtml(max), detail: 'Período não disponível' };
+    if (!Number.isInteger(quota.periodDays) || quota.periodDays < 1) return { value: '—', detail: 'Configuração indisponível' };
+    return { value: escapeHtml(max), detail: `Período de ${escapeHtml(quota.periodDays)} dias` };
   }
 
   function renderOverviewSignals({ plans = null, quota = null } = {}) {

@@ -85,11 +85,16 @@ describe('admin shell contract', () => {
 
   it('renders the real TomTom quota contract without collapsing zero or invalid data', () => {
     assert.deepEqual(quotaLabel({ maxCallsPerPeriod: null, periodDays: 30 }), { value: 'Ilimitada', detail: 'Período: 30 dias' });
-    assert.deepEqual(quotaLabel({ maxCallsPerPeriod: 0, periodDays: 7 }), { value: '0', detail: 'Período: 7 dias' });
-    assert.deepEqual(quotaLabel({ maxCallsPerPeriod: 5000, periodDays: 14 }), { value: '5000', detail: 'Período: 14 dias' });
+    assert.deepEqual(quotaLabel({ maxCallsPerPeriod: 0, periodDays: 7 }), { value: '0', detail: 'Período de 7 dias' });
+    assert.deepEqual(quotaLabel({ maxCallsPerPeriod: 5000, periodDays: 14 }), { value: '5000', detail: 'Período de 14 dias' });
+    assert.deepEqual(quotaLabel({ maxCallsPerPeriod: 0, periodDays: 30, invalidConfig: true }), { value: 'Configuração inválida', detail: 'A quota foi rejeitada por configuração inválida.' });
+    assert.deepEqual(quotaLabel({ maxCallsPerPeriod: 0, periodDays: 30, configError: true }), { value: 'Erro de consulta', detail: 'Não foi possível consultar a configuração da quota.' });
+    assert.deepEqual(quotaLabel({ maxCallsPerPeriod: 5000, periodDays: null, periodMode: 'calendar_month_utc' }), { value: '5000', detail: 'Mês civil UTC' });
+    assert.deepEqual(quotaLabel({ maxCallsPerPeriod: 5000, periodDays: 30, periodMode: 'fixed_days' }), { value: '5000', detail: 'Período de 30 dias' });
+    assert.deepEqual(quotaLabel(null), { value: '—', detail: 'Configuração indisponível' });
+    assert.deepEqual(quotaLabel({}), { value: '—', detail: 'Configuração indisponível' });
+    assert.deepEqual(quotaLabel({ maxCallsPerPeriod: '5000', periodDays: 30 }), { value: '—', detail: 'Configuração indisponível' });
     assert.equal(renderOverviewSignals({ quota: { maxCallsPerPeriod: 0, periodDays: 7 } }).includes('<strong>0</strong>'), true);
-    assert.equal(quotaLabel({ max_calls_per_period: 5000, period_days: 30 }).value, '—');
-    assert.equal(quotaLabel({ maxCallsPerPeriod: '5000', periodDays: 30 }).value, '—');
   });
 
   it('keeps one real h1 and valid accessible section references', () => {
