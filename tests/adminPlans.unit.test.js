@@ -15,6 +15,41 @@ function loadPlansModule() {
   return window.MapleadsAdminPlans;
 }
 
+async function loadAdminAppPlansIntegration(confirmImpl) {
+  const source = fs.readFileSync(path.join(root, 'public/admin/js/admin-app.js'), 'utf8');
+  const plansPanel = new FakeElement('plans-panel');
+  const listeners = {};
+  const captured = [];
+  const window = {
+    location: { hash: '#plans' },
+    confirm: confirmImpl,
+    MapleadsAdminApi: { createAdminApi: () => ({}) },
+    MapleadsAdminComponents: {},
+    MapleadsAdminPresenters: {},
+    MapleadsAdminPlans: {
+      createController: (options) => {
+        captured.push(options);
+        return { mount: async () => [] };
+      },
+    },
+    MapleadsAdminDialog: {},
+    MapleadsAdminRoute: { normalizeRoute: (route) => route, applyRouteTitle: () => {} },
+    addEventListener: (type, listener) => { listeners[type] = listener; },
+  };
+  const document = {
+    activeElement: null,
+    title: '',
+    addEventListener: (type, listener) => { listeners[type] = listener; },
+    querySelector: (selector) => selector === '#plans-panel' ? plansPanel : null,
+    querySelectorAll: () => [],
+    getElementById: (id) => id === 'plans-panel' ? plansPanel : null,
+  };
+  vm.runInNewContext(source, { window, document, console });
+  listeners.DOMContentLoaded();
+  await new Promise((resolve) => setImmediate(resolve));
+  return { captured, plansPanel };
+}
+
 class FakeElement {
   constructor(id = '') {
     this.id = id;
@@ -41,7 +76,7 @@ class FakeRoot extends FakeElement {
   set innerHTML(value) {
     this._innerHTML = value;
     if (value) {
-      ['plans-feedback', 'plans-list', 'plan-editor', 'limits-editor', 'plan-form', 'limits-form', 'plan-create', 'plan-cancel', 'limits-cancel', 'plan-name', 'plan-form-feedback', 'limits-form-feedback'].forEach((id) => {
+      ['plans-feedback', 'plans-list', 'plan-editor', 'limits-editor', 'plan-form', 'limits-form', 'plan-create', 'plan-cancel', 'limits-cancel', 'plan-name', 'plan-form-feedback', 'limits-form-feedback', 'limit-provider'].forEach((id) => {
         if (!this.nodes[id]) this.nodes[id] = new FakeElement(id);
       });
       this.nodes['plan-form'].submitButton = new FakeElement('plan-submit');
@@ -90,6 +125,12 @@ async function mountedController(api, onStatus = () => {}) {
 }
 
 describe('admin Plans & Limits contracts', () => {
+  it('exports the public module through CommonJS and browser globals', () => {
+    const commonjs = require('../public/admin/js/admin-plans.js');
+    assert.equal(typeof commonjs.createController, 'function');
+    assert.equal(typeof loadPlansModule().createController, 'function');
+  });
+
   it('builds exact plan payloads and excludes UI-only fields', () => {
     const plans = loadPlansModule();
     assert.deepEqual(JSON.parse(JSON.stringify(plans.planPayload({
@@ -254,5 +295,75 @@ describe('admin Plans & Limits controller states', () => {
     await controller.submitPlan({ preventDefault() {}, currentTarget: form });
     assert.equal(postCalls, 0);
     assert.match(rootElement.querySelector('#plan-form-feedback').textContent, /inteiro/i);
+  });
+});
+
+describe('admin Plans & Limits confirmation integration', () => {
+  it('injects the real window confirmation function from admin-app', async () => {
+    const seen = [];
+    const { captured } = await loadAdminAppPlansIntegration((message) => { seen.push(message); return true; });
+    assert.equal(captured.length, 1);
+    assert.equal(captured[0].confirmFn('confirmar?'), true);
+    assert.deepEqual(seen, ['confirmar?']);
+  });
+
+  it('allows a confirmed plan creation and identifies the operation', async () => {
+    const prompts = [];
+    const plans = loadPlansModule();
+    const rootElement = new FakeRoot();
+    const calls = [];
+    const controller = plans.createController({
+      api: { get: async () => ({ ok: true, plans: [] }), post: async (url, payload) => { calls.push({ url, payload }); return { ok: true, plan: planFixture() }; } },
+      rootElement,
+      confirmFn: (message) => { prompts.push(message); return true; },
+    });
+    await controller.mount();
+    controller.openCreate();
+    await controller.submitPlan({ preventDefault() {}, currentTarget: validPlanForm(rootElement, { name: 'Pro' }) });
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].url, '/api/admin/plans');
+    assert.match(prompts[0], /Criar o plano "Pro"/i);
+  });
+
+  it('cancelling a plan change prevents writes and preserves form values', async () => {
+    const calls = [];
+    const statuses = [];
+    const plans = loadPlansModule();
+    const rootElement = new FakeRoot();
+    const controller = plans.createController({
+      api: { get: async () => ({ ok: true, plans: [] }), post: async () => { calls.push('post'); return { ok: true, plan: planFixture() }; } },
+      rootElement,
+      confirmFn: () => false,
+      onStatus: (message) => statuses.push(message),
+    });
+    await controller.mount();
+    controller.openCreate();
+    const form = validPlanForm(rootElement, { name: 'Plano mantido no formulário' });
+    await controller.submitPlan({ preventDefault() {}, currentTarget: form });
+    assert.equal(calls.length, 0);
+    assert.equal(statuses.length, 0);
+    assert.equal(form.elements.name.value, 'Plano mantido no formulário');
+  });
+
+  it('cancelling provider limits identifies the plan and provider without writing', async () => {
+    const prompts = [];
+    const calls = [];
+    const plans = loadPlansModule();
+    const rootElement = new FakeRoot();
+    const controller = plans.createController({
+      api: { get: async () => ({ ok: true, plans: [planFixture()] }), put: async () => { calls.push('put'); return { ok: true }; } },
+      rootElement,
+      confirmFn: (message) => { prompts.push(message); return false; },
+    });
+    await controller.mount();
+    controller.openLimits('p1');
+    const form = rootElement.querySelector('#limits-form');
+    form.elements = {
+      provider: { value: 'tomtom' },
+      maxResultsPerPeriod: { value: '1' }, maxCostMicroUsdPerPeriod: { value: '' }, maxApiCallsPerPeriod: { value: '' },
+    };
+    await controller.submitLimit({ preventDefault() {}, currentTarget: form });
+    assert.equal(calls.length, 0);
+    assert.match(prompts[0], /limites.*tomtom.*Free/i);
   });
 });

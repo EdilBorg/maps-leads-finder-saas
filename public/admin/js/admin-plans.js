@@ -1,8 +1,8 @@
 (function initAdminPlans(root, factory) {
   const components = root.MapleadsAdminComponents || {};
-  const module = factory(components);
-  if (typeof module.exports === 'object' && module.exports) module.exports = module.value;
-  else root.MapleadsAdminPlans = module.value;
+  const value = factory(components).value;
+  if (typeof module === 'object' && module.exports) module.exports = value;
+  else root.MapleadsAdminPlans = value;
 }(typeof window !== 'undefined' ? window : globalThis, function createModule(ui) {
   const PROVIDER_CODES = Object.freeze(['dataforseo', 'tomtom', 'apify', 'brightdata']);
   const PLAN_FIELDS = Object.freeze(['name', 'description', 'priceCents', 'currency', 'maxSearchesPerMonth', 'maxResultsPerMonth', 'maxResultsPerSearch', 'features', 'isActive']);
@@ -160,7 +160,9 @@
     async function submitPlan(event) {
       event.preventDefault(); if (!submissionGate.tryStart()) return; const form = event.currentTarget; const raw = values(form, PLAN_FIELDS); const errors = validatePlan(raw); const feedbackTarget = rootElement.querySelector('#plan-form-feedback');
       if (Object.keys(errors).length) { showErrors(feedbackTarget, errors); submissionGate.finish(); return; }
-      if (!confirmFn(selectedPlan ? 'Confirmar alterações ao plano?' : 'Criar este plano?')) { submissionGate.finish(); return; }
+      const planName = String(raw.name || '').trim();
+      const confirmation = selectedPlan ? `Confirmar alterações ao plano "${selectedPlan.name}"?` : `Criar o plano "${planName}"?`;
+      if (!confirmFn(confirmation)) { submissionGate.finish(); return; }
       form.querySelector('[type="submit"]').disabled = true; feedbackTarget.textContent = 'A guardar…';
       try {
         if (selectedPlan) await api.patch(`/api/admin/plans/${encodeURIComponent(selectedPlan.id)}`, planPayload(raw)); else await api.post('/api/admin/plans', planPayload(raw));
@@ -178,7 +180,9 @@
     async function submitLimit(event) {
       event.preventDefault(); if (!selectedPlan || !submissionGate.tryStart()) return; const form = event.currentTarget; const raw = values(form, LIMIT_FIELDS); const errors = validateLimit(raw); const feedbackTarget = rootElement.querySelector('#limits-form-feedback');
       if (Object.keys(errors).length) { showErrors(feedbackTarget, errors); submissionGate.finish(); return; }
-      if (!confirmFn('Confirmar alteração dos limites?')) { submissionGate.finish(); return; }
+      const providerCode = String(form.elements.provider.value || '').trim();
+      const confirmation = `Confirmar alteração dos limites do provider "${providerCode}" no plano "${selectedPlan.name}"?`;
+      if (!confirmFn(confirmation)) { submissionGate.finish(); return; }
       form.querySelector('[type="submit"]').disabled = true; feedbackTarget.textContent = 'A guardar…';
       try {
         await api.put(`/api/admin/plans/${encodeURIComponent(selectedPlan.id)}/limits/${encodeURIComponent(form.elements.provider.value)}`, limitPayload(raw));

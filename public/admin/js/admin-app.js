@@ -18,6 +18,8 @@
 
   function setPanel(id, html) { const element = document.getElementById(id); if (element) element.innerHTML = html; }
 
+  function confirmPlanMutation(message) { return window.confirm(message); }
+
   function setActiveRoute(route) {
     const nextRoute = routeTools.normalizeRoute(route);
     state.route = nextRoute;
@@ -175,7 +177,7 @@
 
   async function loadPlans() {
     if (!plansModule) { setPanel('plans-panel', ui.inlineState('error', 'Plans & limits indisponível', 'O módulo administrativo não foi carregado.')); return; }
-    if (!state.plansController) state.plansController = plansModule.createController({ api, rootElement: $('#plans-panel'), onStatus: setStatus });
+    if (!state.plansController) state.plansController = plansModule.createController({ api, rootElement: $('#plans-panel'), onStatus: setStatus, confirmFn: confirmPlanMutation });
     const result = await state.plansController.mount();
     state.loaded.plans = result !== null;
   }
