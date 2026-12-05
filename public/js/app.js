@@ -3502,7 +3502,8 @@
       if (plansOk) {
         html += '<div class="billing-pro-price">' + esc(proPlanPrice) + ' <span>/ 30 dias</span></div>';
       } else {
-        html += '<p class="muted" role="alert">Não foi possível carregar o preço do plano Pro.</p>';
+        html += '<p class="muted" role="alert">Não foi possível carregar o preço do plano Pro.</p>' +
+          '<button type="button" class="btn btn-ghost btn-sm" id="billing-plans-retry">Tentar novamente</button>';
       }
       if (!methodsOk) {
         html += '<div role="alert"><p class="muted">Não foi possível carregar as formas de pagamento.</p>' +
@@ -3523,6 +3524,8 @@
       if (openBtn) openBtn.addEventListener('click', function () { openSubscribeModal(); });
       const retryQuota = document.getElementById('billing-quota-retry');
       window.MapleadsBillingViewState.bindRetry(retryQuota, function () { loadPlansQuotaView(); });
+      const retryPlans = document.getElementById('billing-plans-retry');
+      window.MapleadsBillingViewState.bindRetry(retryPlans, function () { loadPlansQuotaView(); });
       const retryMethods = document.getElementById('billing-methods-retry');
       window.MapleadsBillingViewState.bindRetry(retryMethods, function () { loadPlansQuotaView(); });
     }

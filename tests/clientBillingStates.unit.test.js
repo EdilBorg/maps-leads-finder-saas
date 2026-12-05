@@ -29,6 +29,16 @@ describe('billing request states', () => {
     assert.match(html, /id="plans-payments-panel"[^>]*aria-live/);
   });
 
+  it('offers a retry only when loading plans fails', () => {
+    const start = app.indexOf('async function loadPlansQuotaViewBody');
+    const end = app.indexOf('function openSubscribeModal()', start);
+    const billing = app.slice(start, end);
+    const plansSection = billing.slice(billing.indexOf('if (plansOk)'), billing.indexOf('if (!methodsOk)'));
+
+    assert.match(plansSection, /if \(plansOk\) \{[\s\S]*billing-pro-price[\s\S]*\} else \{[\s\S]*id="billing-plans-retry"/);
+    assert.match(billing, /bindRetry\(retryPlans, function \(\) \{ loadPlansQuotaView\(\); \}\)/);
+  });
+
   it('keeps reserved searches separate and leaves unavailable quota values unknown', () => {
     const start = app.indexOf('async function loadPlansQuotaViewBody');
     const end = app.indexOf('function openSubscribeModal()', start);
