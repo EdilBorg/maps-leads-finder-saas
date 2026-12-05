@@ -2,7 +2,7 @@ const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
-const { buildDashboardQuotaView } = require('../public/js/dashboardQuota');
+const { buildDashboardQuotaView, readDashboardQuotaResponse } = require('../public/js/dashboardQuota');
 
 const root = path.join(__dirname, '..');
 
@@ -58,6 +58,20 @@ describe('dashboard quota view model', () => {
     assert.deepEqual(view.pro, { active: false, limit: null, used: null, reserved: null, available: null });
     assert.equal(buildDashboardQuotaView({}).planName, null);
   });
+
+  it('keeps rejected quota responses in an error state instead of mapping them to zero', () => {
+    const state = readDashboardQuotaResponse({ ok: false, status: 503, data: null });
+    assert.equal(state.status, 'error');
+    assert.equal(state.view, null);
+  });
+
+  it('keeps absent response in loading and incomplete successful values unknown', () => {
+    assert.equal(readDashboardQuotaResponse(null).status, 'loading');
+    const state = readDashboardQuotaResponse({ ok: true, data: { currentPlan: { type: 'trial' } } });
+    assert.equal(state.status, 'ready');
+    assert.equal(state.view.free.used, null);
+    assert.equal(state.view.free.available, null);
+  });
 });
 
 describe('dashboard quota wiring', () => {
@@ -75,7 +89,7 @@ describe('dashboard quota wiring', () => {
     assert.match(html, /id="dashboard-pro-reserved"/);
     assert.match(html, /id="dashboard-pro-available"/);
     assert.match(app, /api\('\/api\/billing\/quota'\)/);
-    assert.match(app, /buildDashboardQuotaView\(/);
+    assert.match(app, /readDashboardQuotaResponse\(/);
     assert.match(html, /\/js\/dashboardQuota\.js/);
   });
 

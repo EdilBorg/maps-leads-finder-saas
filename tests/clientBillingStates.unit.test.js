@@ -8,20 +8,23 @@ const html = fs.readFileSync(path.join(__dirname, '../public/index.html'), 'utf8
 
 describe('billing request states', () => {
   it('keeps quota failures distinct from a zero quota and offers a retry', () => {
-    assert.match(app, /qRes\s*&&\s*qRes\.ok/);
+    assert.match(app, /buildBillingState\([\s\S]*quota: qRes/);
+    assert.match(app, /billingState\.quota\)/);
     assert.match(app, /quota.*(indisponível|indisponivel|erro)/i);
     assert.match(app, /id="billing-quota-retry"/);
   });
 
   it('shows an empty payment state only after a successful payments response', () => {
-    assert.match(app, /payRes\s*&&\s*payRes\.ok/);
-    assert.match(app, /payRes\.ok[\s\S]*Ainda não existem pagamentos/);
-    assert.match(app, /payRes\.ok[\s\S]*Erro ao carregar pagamentos/);
+    assert.match(app, /billingState\.payments\.status === 'empty'[\s\S]*Ainda não existem pagamentos/);
+    assert.match(app, /billingState\.payments\.status === 'available'[\s\S]*payments\.map/);
+    assert.match(app, /Erro ao carregar pagamentos/);
   });
 
   it('does not discard healthy sections when one billing request fails', () => {
-    assert.match(app, /pRes\s*&&\s*pRes\.ok/);
-    assert.match(app, /methRes\s*&&\s*methRes\.ok/);
+    assert.match(app, /plans: pRes/);
+    assert.match(app, /methods: methRes/);
+    assert.match(app, /hasData\(billingState\.plans\)/);
+    assert.match(app, /hasData\(billingState\.methods\)/);
     assert.match(html, /id="plans-current-panel"[^>]*aria-live/);
     assert.match(html, /id="plans-payments-panel"[^>]*aria-live/);
   });

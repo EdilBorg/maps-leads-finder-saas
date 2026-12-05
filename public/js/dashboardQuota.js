@@ -42,5 +42,18 @@
     };
   }
 
-  return { buildDashboardQuotaView };
+  function readDashboardQuotaResponse(response) {
+    if (response == null) return { status: 'loading', view: null, message: null };
+    if (!response.ok || !response.data || typeof response.data !== 'object' || Array.isArray(response.data)) {
+      const error = response.data && typeof response.data.error === 'string' ? response.data.error : null;
+      return {
+        status: 'error',
+        view: null,
+        message: error || 'Não foi possível carregar a utilização.',
+      };
+    }
+    return { status: 'ready', view: buildDashboardQuotaView(response.data), message: null };
+  }
+
+  return { buildDashboardQuotaView, readDashboardQuotaResponse };
 });

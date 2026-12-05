@@ -203,15 +203,7 @@
 
   function showView(view) {
     $$('.view').forEach((el) => el.classList.toggle('active', el.id === 'view-' + view));
-    $$('.nav-item[data-view]').forEach((el) => {
-      const dv = el.getAttribute('data-view');
-      if (dv) {
-        const isCurrent = dv === view;
-        el.classList.toggle('active', isCurrent);
-        if (isCurrent) el.setAttribute('aria-current', 'page');
-        else el.removeAttribute('aria-current');
-      }
-    });
+    window.MapleadsNavigationState.setCurrentNavigation($$('.nav-item[data-view]'), view);
     const t = $('#topbar-title');
     if (t) t.textContent = titles[view] || 'Maps Leads Finder';
     closeMobileSidebar();
@@ -1049,12 +1041,9 @@
           tr.appendChild(td);
         });
         const tdAct = document.createElement('td');
-        const openBtn = document.createElement('button');
-        openBtn.type = 'button';
-        openBtn.className = 'btn btn-ghost btn-sm history-open-search';
-        openBtn.textContent = 'Ver resultados';
-        openBtn.setAttribute('aria-label', 'Ver resultados: ' + [item.query, item.location].filter(Boolean).join(', '));
-        openBtn.addEventListener('click', () => openSearch(item.id));
+        const openBtn = window.MapleadsNavigationState.createSearchOpenButton(
+          document, item, openSearch, 'btn btn-ghost btn-sm history-open-search'
+        );
         const delBtn = document.createElement('button');
         delBtn.type = 'button';
         delBtn.className = 'btn btn-danger btn-sm';
@@ -2842,8 +2831,7 @@
     return value == null ? '—' : String(value);
   }
 
-  function renderDashboardQuota(data) {
-    const view = window.MapleadsDashboardQuota.buildDashboardQuotaView(data);
+  function renderDashboardQuota(view) {
     const loading = $('#dashboard-quota-loading');
     const error = $('#dashboard-quota-error');
     const content = $('#dashboard-quota-content');
@@ -2893,8 +2881,9 @@
     try {
       const res = await api('/api/billing/quota');
       if (requestSeq !== dashboardQuotaRequestSeq) return;
-      if (!res.ok) throw new Error((res.data && res.data.error) || 'Não foi possível carregar a utilização.');
-      renderDashboardQuota(res.data || {});
+      const state = window.MapleadsDashboardQuota.readDashboardQuotaResponse(res);
+      if (state.status !== 'ready') throw new Error(state.message || 'Não foi possível carregar a utilização.');
+      renderDashboardQuota(state.view);
     } catch (err) {
       if (requestSeq !== dashboardQuotaRequestSeq) return;
       if (summary) summary.setAttribute('aria-busy', 'false');
@@ -2949,12 +2938,9 @@
         tr.appendChild(td);
       });
       const actionCell = document.createElement('td');
-      const openButton = document.createElement('button');
-      openButton.type = 'button';
-      openButton.className = 'btn btn-ghost btn-sm dashboard-open-search';
-      openButton.textContent = 'Ver resultados';
-      openButton.setAttribute('aria-label', 'Ver resultados: ' + [item.query, item.location].filter(Boolean).join(', '));
-      openButton.addEventListener('click', () => openSearch(item.id));
+      const openButton = window.MapleadsNavigationState.createSearchOpenButton(
+        document, item, openSearch, 'btn btn-ghost btn-sm dashboard-open-search'
+      );
       actionCell.appendChild(openButton);
       tr.appendChild(actionCell);
       tbody.appendChild(tr);
@@ -3046,7 +3032,7 @@
   }
 
   const dashboardQuotaRetry = $('#dashboard-quota-retry');
-  if (dashboardQuotaRetry) dashboardQuotaRetry.addEventListener('click', loadDashboardQuota);
+  window.MapleadsBillingViewState.bindRetry(dashboardQuotaRetry, loadDashboardQuota);
 
   let settingsInFlight = null;
 
@@ -3401,12 +3387,18 @@
       api('/api/billing/payment-methods').catch(function () { return { ok: false, data: null }; }),
     ]);
 
-    const quotaOk = !!(qRes && qRes.ok && qRes.data);
-    const plansOk = !!(pRes && pRes.ok && pRes.data && Array.isArray(pRes.data.plans));
-    const paymentsOk = !!(payRes && payRes.ok && payRes.data && Array.isArray(payRes.data.payments));
-    const methodsOk = !!(methRes && methRes.ok && methRes.data);
-    const data = quotaOk ? qRes.data : {};
-    const plans = plansOk ? pRes.data.plans : [];
+    const billingState = window.MapleadsBillingViewState.buildBillingState({
+      quota: qRes,
+      plans: pRes,
+      payments: payRes,
+      methods: methRes,
+    });
+    const quotaOk = window.MapleadsBillingViewState.hasData(billingState.quota);
+    const plansOk = window.MapleadsBillingViewState.hasData(billingState.plans);
+    const paymentsOk = window.MapleadsBillingViewState.hasData(billingState.payments);
+    const methodsOk = window.MapleadsBillingViewState.hasData(billingState.methods);
+    const data = quotaOk ? billingState.quota.data : {};
+    const plans = plansOk ? billingState.plans.data : [];
     const proPlan = plans.find(function (plan) {
       return String(plan && plan.name || '').trim().toLowerCase() === 'pro';
     }) || null;
@@ -3530,19 +3522,19 @@
       const openBtn = document.getElementById('btn-open-subscribe-modal');
       if (openBtn) openBtn.addEventListener('click', function () { openSubscribeModal(); });
       const retryQuota = document.getElementById('billing-quota-retry');
-      if (retryQuota) retryQuota.addEventListener('click', function () { loadPlansQuotaView(); });
+      window.MapleadsBillingViewState.bindRetry(retryQuota, function () { loadPlansQuotaView(); });
       const retryMethods = document.getElementById('billing-methods-retry');
-      if (retryMethods) retryMethods.addEventListener('click', function () { loadPlansQuotaView(); });
+      window.MapleadsBillingViewState.bindRetry(retryMethods, function () { loadPlansQuotaView(); });
     }
 
     window.__billingPlansCache = plansOk ? plans : [];
-    window.__billingMethodsCache = methodsOk && Array.isArray(methRes.data.methods) ? methRes.data.methods : [];
-    window.__billingGatewayOk = methodsOk ? !!methRes.data.gatewayConfigured : false;
+    window.__billingMethodsCache = methodsOk ? billingState.methods.data : [];
+    window.__billingGatewayOk = methodsOk ? !!billingState.methods.payload.gatewayConfigured : false;
 
     if (pays) {
-      const payments = paymentsOk ? payRes.data.payments : [];
+      const payments = paymentsOk ? billingState.payments.data : [];
       pays.innerHTML = '<h3 style="margin:0 0 .5rem;font-size:1rem">Histórico de pagamentos</h3>' +
-        (paymentsOk ? (payments.length ? payments.map(function (p) {
+        (billingState.payments.status === 'available' ? payments.map(function (p) {
           const demoBadge = p.isDemo ? '<span class="billing-badge-demo">DEMO</span>' : '';
           return '<div class="billing-history-row">' +
             '<div><strong>' + esc(p.planName || 'Pro') + '</strong>' + demoBadge +
@@ -3552,12 +3544,13 @@
             '</div></div>' +
             '<div style="text-align:right"><div>' + esc(fmtMoney(p.amountCents, p.currency)) + '</div>' +
             '<div class="muted" style="font-size:.82rem">' + esc(paymentStatusPt(p.status)) + '</div></div></div>';
-        }).join('') : '<p class="muted" style="margin:.5rem 0 0">Ainda não existem pagamentos. Quando assinares o Pro, o histórico aparece aqui.</p>') :
+        }).join('') : billingState.payments.status === 'empty'
+          ? '<p class="muted" style="margin:.5rem 0 0">Ainda não existem pagamentos. Quando assinares o Pro, o histórico aparece aqui.</p>' :
           '<div role="alert"><p class="muted" style="margin:.5rem 0 0">Erro ao carregar pagamentos. Tenta novamente.</p>' +
           '<button type="button" class="btn btn-ghost btn-sm" id="billing-payments-retry">Tentar novamente</button></div>');
       pays.setAttribute('aria-busy', 'false');
       const retryPayments = document.getElementById('billing-payments-retry');
-      if (retryPayments) retryPayments.addEventListener('click', function () { loadPlansQuotaView(); });
+      window.MapleadsBillingViewState.bindRetry(retryPayments, function () { loadPlansQuotaView(); });
     }
 
     try { handleBillingReturn(); } catch (_) {}
