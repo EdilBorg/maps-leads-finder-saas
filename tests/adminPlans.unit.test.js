@@ -15,6 +15,80 @@ function loadPlansModule() {
   return window.MapleadsAdminPlans;
 }
 
+class FakeElement {
+  constructor(id = '') {
+    this.id = id;
+    this.innerHTML = '';
+    this.textContent = '';
+    this.hidden = false;
+    this.disabled = false;
+    this.elements = {};
+    this.listeners = {};
+  }
+
+  addEventListener(type, listener) { this.listeners[type] = listener; }
+  querySelector(selector) { return selector === '[type="submit"]' ? this.submitButton : null; }
+  querySelectorAll() { return []; }
+  focus() {}
+}
+
+class FakeRoot extends FakeElement {
+  constructor() {
+    super('root');
+    this.nodes = {};
+  }
+
+  set innerHTML(value) {
+    this._innerHTML = value;
+    if (value) {
+      ['plans-feedback', 'plans-list', 'plan-editor', 'limits-editor', 'plan-form', 'limits-form', 'plan-create', 'plan-cancel', 'limits-cancel', 'plan-name', 'plan-form-feedback', 'limits-form-feedback'].forEach((id) => {
+        if (!this.nodes[id]) this.nodes[id] = new FakeElement(id);
+      });
+      this.nodes['plan-form'].submitButton = new FakeElement('plan-submit');
+      this.nodes['limits-form'].submitButton = new FakeElement('limits-submit');
+    }
+  }
+
+  get innerHTML() { return this._innerHTML; }
+  querySelector(selector) {
+    if (selector.startsWith('#')) return this.nodes[selector.slice(1)] || null;
+    if (selector === '[data-plan-create]') return this.nodes['plan-create'];
+    if (selector === '[data-plan-cancel]') return this.nodes['plan-cancel'];
+    if (selector === '[data-limits-cancel]') return this.nodes['limits-cancel'];
+    return null;
+  }
+  querySelectorAll() { return []; }
+}
+
+function planFixture(id = 'p1') {
+  return {
+    id, name: 'Free', description: 'Plano gratuito', priceCents: 0, currency: 'USD',
+    maxSearchesPerMonth: 0, maxResultsPerMonth: 0, maxResultsPerSearch: 0,
+    features: {}, isActive: true, providerLimits: [],
+  };
+}
+
+function validPlanForm(root, overrides = {}) {
+  const values = {
+    name: 'Free', description: '', priceCents: '0', currency: 'USD',
+    maxSearchesPerMonth: '0', maxResultsPerMonth: '0', maxResultsPerSearch: '0',
+    features: '{}', isActive: true, ...overrides,
+  };
+  const form = root.querySelector('#plan-form');
+  form.elements = Object.fromEntries(Object.entries(values).map(([name, value]) => [name, {
+    type: name === 'isActive' ? 'checkbox' : 'text', value: name === 'isActive' ? '' : String(value), checked: name === 'isActive' ? value : false,
+  }]));
+  return form;
+}
+
+async function mountedController(api, onStatus = () => {}) {
+  const plans = loadPlansModule();
+  const rootElement = new FakeRoot();
+  const controller = plans.createController({ api, rootElement, onStatus });
+  await controller.mount();
+  return { controller, rootElement };
+}
+
 describe('admin Plans & Limits contracts', () => {
   it('builds exact plan payloads and excludes UI-only fields', () => {
     const plans = loadPlansModule();
@@ -37,6 +111,14 @@ describe('admin Plans & Limits contracts', () => {
     assert.deepEqual(JSON.parse(JSON.stringify(plans.validatePlan({ name: 'Free', priceCents: '0', maxSearchesPerMonth: '0', maxResultsPerMonth: '0', maxResultsPerSearch: '0', currency: 'USD', features: '{}' }))), {});
   });
 
+  it('accepts the largest safe integer and rejects unsafe plan integers', () => {
+    const plans = loadPlansModule();
+    const safe = { name: 'Large', currency: 'USD', priceCents: String(Number.MAX_SAFE_INTEGER), maxSearchesPerMonth: '0', maxResultsPerMonth: '0', maxResultsPerSearch: '0' };
+    assert.equal(JSON.stringify(plans.validatePlan(safe)), '{}');
+    assert.match(plans.validatePlan({ ...safe, priceCents: String(Number.MAX_SAFE_INTEGER + 1) }).priceCents, /inteiro/i);
+    assert.match(plans.validatePlan({ ...safe, priceCents: '999999999999999999999999999999999999' }).priceCents, /inteiro/i);
+  });
+
   it('preserves null, zero, and positive provider limit meanings', () => {
     const plans = loadPlansModule();
     assert.deepEqual(JSON.parse(JSON.stringify(plans.limitPayload({ maxResultsPerPeriod: '', maxCostMicroUsdPerPeriod: '0', maxApiCallsPerPeriod: '500' }))), {
@@ -46,6 +128,14 @@ describe('admin Plans & Limits contracts', () => {
       maxCostMicroUsdPerPeriod: 'Introduz um inteiro igual ou superior a zero, ou deixa vazio para ilimitado.',
       maxApiCallsPerPeriod: 'Introduz um inteiro igual ou superior a zero, ou deixa vazio para ilimitado.',
     });
+  });
+
+  it('rejects unsafe integers in every provider limit field', () => {
+    const plans = loadPlansModule();
+    const unsafe = String(Number.MAX_SAFE_INTEGER + 1);
+    const errors = plans.validateLimit({ maxResultsPerPeriod: unsafe, maxCostMicroUsdPerPeriod: unsafe, maxApiCallsPerPeriod: unsafe });
+    assert.equal(Object.keys(errors).length, 3);
+    assert.match(errors.maxResultsPerPeriod, /inteiro/i);
   });
 
   it('renders real plan values safely and distinguishes empty state', () => {
@@ -106,5 +196,63 @@ describe('admin API plan mutations', () => {
       ['/api/admin/plans/p1', 'PATCH'], ['/api/admin/plans/p1/limits/tomtom', 'PUT'],
     ]);
     assert.equal(calls[3].options.headers['X-CSRF-Token'], 'csrf-plan');
+  });
+});
+
+describe('admin Plans & Limits controller states', () => {
+  it('ends loading and renders data after a successful load', async () => {
+    const { rootElement } = await mountedController({ get: async () => ({ ok: true, plans: [planFixture()] }) });
+    assert.doesNotMatch(rootElement.querySelector('#plans-list').innerHTML, /A carregar planos/);
+    assert.match(rootElement.querySelector('#plans-list').innerHTML, /Plano gratuito/);
+  });
+
+  it('ends loading in the list and shows an error after a failed load', async () => {
+    const { rootElement } = await mountedController({ get: async () => { throw new Error('falha de rede'); } });
+    assert.doesNotMatch(rootElement.querySelector('#plans-list').innerHTML, /A carregar planos/);
+    assert.match(rootElement.querySelector('#plans-list').innerHTML, /falha de rede/);
+    assert.match(rootElement.querySelector('#plans-feedback').innerHTML, /falha de rede/);
+  });
+
+  it('reports a saved mutation when its refresh also succeeds', async () => {
+    const statuses = [];
+    let getCount = 0;
+    const { controller, rootElement } = await mountedController({
+      get: async () => { getCount += 1; return { ok: true, plans: getCount === 1 ? [] : [planFixture()] }; },
+      post: async () => ({ ok: true, plan: planFixture() }),
+    }, (message, kind) => statuses.push({ message, kind }));
+    controller.openCreate();
+    const form = validPlanForm(rootElement);
+    await controller.submitPlan({ preventDefault() {}, currentTarget: form });
+    assert.deepEqual(statuses, [{ message: 'Plano guardado.', kind: 'success' }]);
+    assert.match(rootElement.querySelector('#plans-list').innerHTML, /Plano gratuito/);
+    assert.doesNotMatch(rootElement.querySelector('#plans-list').innerHTML, /A carregar planos/);
+  });
+
+  it('distinguishes a saved mutation from a failed refresh', async () => {
+    const statuses = [];
+    let getCount = 0;
+    const { controller, rootElement } = await mountedController({
+      get: async () => { getCount += 1; if (getCount === 1) return { ok: true, plans: [] }; throw new Error('refresh indisponível'); },
+      post: async () => ({ ok: true, plan: planFixture() }),
+    }, (message, kind) => statuses.push({ message, kind }));
+    controller.openCreate();
+    const form = validPlanForm(rootElement);
+    await controller.submitPlan({ preventDefault() {}, currentTarget: form });
+    assert.deepEqual(statuses, [{ message: 'Plano guardado, mas não foi possível atualizar a lista.', kind: 'warning' }]);
+    assert.match(rootElement.querySelector('#plans-list').innerHTML, /refresh indisponível/);
+    assert.doesNotMatch(rootElement.querySelector('#plans-list').innerHTML, /A carregar planos/);
+  });
+
+  it('does not send an unsafe integer to the mutation API', async () => {
+    let postCalls = 0;
+    const { controller, rootElement } = await mountedController({
+      get: async () => ({ ok: true, plans: [] }),
+      post: async () => { postCalls += 1; return { ok: true, plan: planFixture() }; },
+    });
+    controller.openCreate();
+    const form = validPlanForm(rootElement, { priceCents: String(Number.MAX_SAFE_INTEGER + 1) });
+    await controller.submitPlan({ preventDefault() {}, currentTarget: form });
+    assert.equal(postCalls, 0);
+    assert.match(rootElement.querySelector('#plan-form-feedback').textContent, /inteiro/i);
   });
 });

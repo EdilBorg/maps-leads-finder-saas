@@ -12,7 +12,9 @@
 
   function integerError(value, emptyAllowed = false) {
     if (emptyAllowed && (value === '' || value == null)) return null;
-    return /^\d+$/.test(String(value)) ? null : 'Introduz um inteiro igual ou superior a zero.';
+    const text = String(value);
+    if (!/^\d+$/.test(text)) return 'Introduz um inteiro igual ou superior a zero.';
+    return Number.isSafeInteger(Number(text)) ? null : 'Introduz um inteiro igual ou superior a zero.';
   }
 
   function validatePlan(values = {}) {
@@ -160,7 +162,12 @@
       if (Object.keys(errors).length) { showErrors(feedbackTarget, errors); submissionGate.finish(); return; }
       if (!confirmFn(selectedPlan ? 'Confirmar alterações ao plano?' : 'Criar este plano?')) { submissionGate.finish(); return; }
       form.querySelector('[type="submit"]').disabled = true; feedbackTarget.textContent = 'A guardar…';
-      try { if (selectedPlan) await api.patch(`/api/admin/plans/${encodeURIComponent(selectedPlan.id)}`, planPayload(raw)); else await api.post('/api/admin/plans', planPayload(raw)); closeEditors(); await load(); onStatus('Plano guardado.', 'success'); }
+      try {
+        if (selectedPlan) await api.patch(`/api/admin/plans/${encodeURIComponent(selectedPlan.id)}`, planPayload(raw)); else await api.post('/api/admin/plans', planPayload(raw));
+        closeEditors();
+        const refreshed = await load();
+        onStatus(refreshed === null ? 'Plano guardado, mas não foi possível atualizar a lista.' : 'Plano guardado.', refreshed === null ? 'warning' : 'success');
+      }
       catch (error) { feedbackTarget.textContent = errorMessage(error); onStatus(errorMessage(error), 'error'); }
       finally { submissionGate.finish(); form.querySelector('[type="submit"]').disabled = false; }
     }
@@ -173,14 +180,32 @@
       if (Object.keys(errors).length) { showErrors(feedbackTarget, errors); submissionGate.finish(); return; }
       if (!confirmFn('Confirmar alteração dos limites?')) { submissionGate.finish(); return; }
       form.querySelector('[type="submit"]').disabled = true; feedbackTarget.textContent = 'A guardar…';
-      try { await api.put(`/api/admin/plans/${encodeURIComponent(selectedPlan.id)}/limits/${encodeURIComponent(form.elements.provider.value)}`, limitPayload(raw)); closeEditors(); await load(); onStatus('Limites guardados.', 'success'); }
+      try {
+        await api.put(`/api/admin/plans/${encodeURIComponent(selectedPlan.id)}/limits/${encodeURIComponent(form.elements.provider.value)}`, limitPayload(raw));
+        closeEditors();
+        const refreshed = await load();
+        onStatus(refreshed === null ? 'Limites guardados, mas não foi possível atualizar a lista.' : 'Limites guardados.', refreshed === null ? 'warning' : 'success');
+      }
       catch (error) { feedbackTarget.textContent = errorMessage(error); onStatus(errorMessage(error), 'error'); }
       finally { submissionGate.finish(); form.querySelector('[type="submit"]').disabled = false; }
     }
     async function load() {
       const list = rootElement.querySelector('#plans-list'); if (list) list.innerHTML = ui.inlineState('loading', 'A carregar planos…', 'A consultar /api/admin/plans.');
-      try { const response = await api.get('/api/admin/plans'); plans = extractPlansResponse(response); renderList(); return plans; }
-      catch (error) { feedback('plans-feedback', errorMessage(error)); return null; }
+      let loaded = false;
+      try {
+        const response = await api.get('/api/admin/plans');
+        plans = extractPlansResponse(response);
+        renderList();
+        loaded = true;
+        return plans;
+      } catch (error) {
+        const message = errorMessage(error);
+        feedback('plans-feedback', message);
+        if (list) list.innerHTML = ui.inlineState('error', 'Não foi possível carregar os planos.', message);
+        return null;
+      } finally {
+        if (!loaded && list && /admin-inline-loading/.test(list.innerHTML)) list.innerHTML = ui.inlineState('error', 'Não foi possível carregar os planos.', 'A lista não foi atualizada.');
+      }
     }
     async function mount() { renderShell(); return load(); }
     return { mount, load, getPlans: () => plans, openCreate, openEdit, openLimits, closeEditors, submitPlan, submitLimit };
