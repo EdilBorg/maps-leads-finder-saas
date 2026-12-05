@@ -25,6 +25,7 @@ button { cursor: pointer; }
 .admin-topbar-left { display: flex; align-items: center; gap: 12px; min-width: 0; }
 .admin-mobile-toggle { display: none; width: 36px; height: 36px; border: 1px solid var(--color-graphite); border-radius: 6px; background: transparent; }
 .admin-crumb { color: var(--color-fog); font-size: 12px; }
+.admin-route-title { color: var(--color-mist); font-size: 12px; font-weight: 510; }
 .admin-context { display: flex; align-items: center; gap: 8px; color: var(--color-fog); font-size: 12px; }
 .admin-context strong { color: var(--color-mist); font-weight: 500; }
 .admin-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--color-pulse-green); }

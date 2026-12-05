@@ -3,6 +3,8 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { describe, it } = require('node:test');
 const vm = require('node:vm');
+const { quotaLabel, renderOverviewSignals } = require('../public/admin/js/admin-presenters.js');
+const { applyRouteTitle } = require('../public/admin/js/admin-route.js');
 
 const root = path.join(__dirname, '..');
 
@@ -77,8 +79,69 @@ describe('admin shell contract', () => {
     assert.match(source, /não está disponível|não exposto/i);
     assert.match(source, /renderInterventionSource/);
     assert.match(source, /resolution-refresh/);
-    assert.match(source, /setAttribute\('inert'/);
+    assert.match(source, /dialogTools\.openDialog/);
     assert.doesNotMatch(source, /\/api\/admin\/users|\/api\/admin\/overview|revenue|convers/i);
+  });
+
+  it('renders the real TomTom quota contract without collapsing zero or invalid data', () => {
+    assert.deepEqual(quotaLabel({ maxCallsPerPeriod: null, periodDays: 30 }), { value: 'Ilimitada', detail: 'Período: 30 dias' });
+    assert.deepEqual(quotaLabel({ maxCallsPerPeriod: 0, periodDays: 7 }), { value: '0', detail: 'Período: 7 dias' });
+    assert.deepEqual(quotaLabel({ maxCallsPerPeriod: 5000, periodDays: 14 }), { value: '5000', detail: 'Período: 14 dias' });
+    assert.equal(renderOverviewSignals({ quota: { maxCallsPerPeriod: 0, periodDays: 7 } }).includes('<strong>0</strong>'), true);
+    assert.equal(quotaLabel({ max_calls_per_period: 5000, period_days: 30 }).value, '—');
+    assert.equal(quotaLabel({ maxCallsPerPeriod: '5000', periodDays: 30 }).value, '—');
+  });
+
+  it('keeps one real h1 and valid accessible section references', () => {
+    const html = fs.readFileSync(path.join(root, 'public/admin/index.html'), 'utf8');
+    assert.equal((html.match(/<h1\b/g) || []).length, 1);
+    const ids = new Set([...html.matchAll(/\bid="([^"]+)"/g)].map((match) => match[1]));
+    for (const match of html.matchAll(/aria-labelledby="([^"]+)"/g)) assert.equal(ids.has(match[1]), true, match[1]);
+    assert.match(html, /id="admin-route-title"/);
+    const app = fs.readFileSync(path.join(root, 'public/admin/js/admin-app.js'), 'utf8');
+    assert.match(app, /routeTools\.applyRouteTitle/);
+  });
+
+  it('updates the accessible h1, topbar title, and document title together on navigation', () => {
+    const elements = { 'admin-page-title': {}, 'admin-route-title': {} };
+    const documentRef = { title: '', getElementById: (id) => elements[id] };
+    applyRouteTitle(documentRef, 'interventions');
+    assert.equal(elements['admin-page-title'].textContent, 'Interventions');
+    assert.equal(elements['admin-route-title'].textContent, 'Interventions');
+    assert.equal(documentRef.title, 'Interventions · Mapleads Admin');
+  });
+});
+
+describe('admin focus behavior', () => {
+  it('wraps Tab and Shift+Tab within the inspector focusables', () => {
+    const focusTrap = require('../public/admin/js/admin-dialog.js');
+    const first = { focus: () => { first.focused = true; } };
+    const last = { focus: () => { last.focused = true; } };
+    const container = { querySelectorAll: () => [first, last] };
+    const forward = { key: 'Tab', shiftKey: false, preventDefault: () => { forward.prevented = true; }, target: last };
+    focusTrap.handleDialogKeydown(forward, container, () => {});
+    assert.equal(forward.prevented, true);
+    assert.equal(first.focused, true);
+    const backward = { key: 'Tab', shiftKey: true, preventDefault: () => { backward.prevented = true; }, target: first };
+    focusTrap.handleDialogKeydown(backward, container, () => {});
+    assert.equal(backward.prevented, true);
+    assert.equal(last.focused, true);
+  });
+
+  it('opens with focus, makes the background inert, and restores focus on close', () => {
+    const focusTrap = require('../public/admin/js/admin-dialog.js');
+    const container = { hidden: true };
+    const background = { setAttribute: (name, value) => { background[name] = value; }, removeAttribute: (name) => { delete background[name]; } };
+    const opener = { focus: () => { opener.focused = true; } };
+    const closeButton = { focus: () => { closeButton.focused = true; } };
+    const returned = focusTrap.openDialog({ container, background, focusTarget: closeButton, activeElement: opener });
+    assert.equal(container.hidden, false);
+    assert.equal(background.inert, '');
+    assert.equal(closeButton.focused, true);
+    focusTrap.closeDialog({ container, background, returnFocus: returned });
+    assert.equal(container.hidden, true);
+    assert.equal(background.inert, undefined);
+    assert.equal(opener.focused, true);
   });
 });
 

@@ -1,7 +1,10 @@
 (function initAdminApp(root) {
   const api = root.MapleadsAdminApi.createAdminApi();
   const ui = root.MapleadsAdminComponents;
-    const state = { route: '', selected: null, inspectorReturnFocus: null, interventions: [], loaded: {} };
+  const presenters = root.MapleadsAdminPresenters;
+  const dialogTools = root.MapleadsAdminDialog;
+  const routeTools = root.MapleadsAdminRoute;
+  const state = { route: '', selected: null, inspectorReturnFocus: null, interventions: [], loaded: {} };
   const $ = (selector, scope = document) => scope.querySelector(selector);
   const $$ = (selector, scope = document) => Array.from(scope.querySelectorAll(selector));
 
@@ -14,12 +17,8 @@
 
   function setPanel(id, html) { const element = document.getElementById(id); if (element) element.innerHTML = html; }
 
-  function routeTitle(route) {
-    return ({ overview: 'Overview operacional', interventions: 'Interventions', plans: 'Plans & limits', pricing: 'Provider pricing', 'tomtom-quota': 'TomTom quota' })[route] || 'Overview operacional';
-  }
-
   function setActiveRoute(route) {
-    const nextRoute = ['overview', 'interventions', 'plans', 'pricing', 'tomtom-quota'].includes(route) ? route : 'overview';
+    const nextRoute = routeTools.normalizeRoute(route);
     state.route = nextRoute;
     $$('.admin-nav-item').forEach((item) => {
       const active = item.dataset.route === nextRoute;
@@ -27,19 +26,19 @@
       if (active) item.setAttribute('aria-current', 'page'); else item.removeAttribute('aria-current');
     });
     $$('.admin-view').forEach((view) => { view.hidden = view.dataset.view !== nextRoute; });
+    routeTools.applyRouteTitle(document, nextRoute);
     const heading = $('#admin-page-title');
-    if (heading) { heading.textContent = routeTitle(nextRoute); heading.focus({ preventScroll: true }); }
-    document.title = `${routeTitle(nextRoute)} · Mapleads Admin`;
+    if (heading) heading.focus({ preventScroll: true });
     if (!state.loaded[nextRoute]) loadRoute(nextRoute);
   }
 
   function openInspector(item) {
     if (!item) return;
-    state.selected = item;
-    state.inspectorReturnFocus = document.activeElement;
     const drawer = $('#admin-inspector');
     const body = $('#admin-inspector-body');
     if (!drawer || !body) return;
+    if (!drawer.hidden) { $('#admin-inspector-close')?.focus(); return; }
+    state.selected = item;
     const provider = item.type === 'tomtom' ? 'TomTom' : 'Quota de pesquisa';
     body.innerHTML = `<dl class="admin-detail-list">
       <div><dt>Tipo</dt><dd>${ui.escapeHtml(provider)}</dd></div>
@@ -50,17 +49,18 @@
       <div><dt>Motivo</dt><dd>${ui.escapeHtml(item.reason || item.last_error || 'A aguardar evidência operacional.')}</dd></div>
       <div><dt>Criada</dt><dd>${ui.escapeHtml(ui.formatDate(item.created_at))}</dd></div>
     </dl>`;
-    drawer.hidden = false;
-    $('.admin-shell')?.setAttribute('inert', '');
-    $('#admin-inspector-close')?.focus();
+    state.inspectorReturnFocus = dialogTools.openDialog({
+      container: drawer,
+      background: $('.admin-shell'),
+      focusTarget: $('#admin-inspector-close'),
+      activeElement: document.activeElement,
+    });
   }
 
   function closeInspector() {
     const drawer = $('#admin-inspector');
-    if (drawer) drawer.hidden = true;
-    $('.admin-shell')?.removeAttribute('inert');
+    dialogTools.closeDialog({ container: drawer, background: $('.admin-shell'), returnFocus: state.inspectorReturnFocus });
     state.selected = null;
-    if (state.inspectorReturnFocus && typeof state.inspectorReturnFocus.focus === 'function') state.inspectorReturnFocus.focus();
     state.inspectorReturnFocus = null;
   }
 
@@ -163,12 +163,8 @@
 
   function renderOverviewSummary(results) {
     const plans = results[2].status === 'fulfilled' ? (results[2].value.plans || []) : null;
-    const quota = results[3].status === 'fulfilled' ? (results[3].value.config || results[3].value) : null;
-    setPanel('overview-signals', `<div class="admin-signal-grid">
-      <div class="admin-signal"><span>Planos configurados</span><strong>${plans ? plans.length : '—'}</strong><small>${plans ? 'Fonte: /api/admin/plans' : 'Dados indisponíveis'}</small></div>
-      <div class="admin-signal"><span>Quota TomTom</span><strong>${quota && quota.max_calls_per_period == null ? 'Ilimitada' : quota && quota.max_calls_per_period != null ? ui.escapeHtml(quota.max_calls_per_period) : '—'}</strong><small>${quota ? `Período: ${ui.escapeHtml(quota.period_days)} dias` : 'Não configurada ou indisponível'}</small></div>
-      <div class="admin-signal"><span>Telemetria global</span><strong>Não exposta</strong><small>A API atual fornece configuração, não consumo global.</small></div>
-    </div>`);
+    const quota = results[3].status === 'fulfilled' ? results[3].value : null;
+    setPanel('overview-signals', presenters.renderOverviewSignals({ plans, quota }));
   }
 
   function renderBlocked(route) {
@@ -245,7 +241,8 @@
     $('#resolution-dialog')?.addEventListener('close', () => { state.selected = null; });
     $('#resolution-cancel')?.addEventListener('click', () => $('#resolution-dialog')?.close());
     document.addEventListener('keydown', (event) => {
-      if (event.key === 'Escape' && !$('#admin-inspector')?.hidden) closeInspector();
+      const inspector = $('#admin-inspector');
+      if (!inspector?.hidden) dialogTools.handleDialogKeydown(event, inspector.querySelector('.admin-inspector-panel'), closeInspector);
     });
     setActiveRoute(window.location.hash.slice(1) || 'overview');
   }

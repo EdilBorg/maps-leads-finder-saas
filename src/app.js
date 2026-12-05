@@ -122,6 +122,9 @@ function createApp(options = {}) {
     res.sendFile(path.join(__dirname, '..', 'public', 'admin', 'index.html'));
   });
 
+  // Protect every administrative asset before the public static middleware.
+  app.use('/admin', gateAdmin);
+
   app.use(
     express.static(path.join(__dirname, '..', 'public'), {
       index: false,

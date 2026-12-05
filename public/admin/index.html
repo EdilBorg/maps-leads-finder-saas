@@ -24,11 +24,11 @@
     </aside>
     <main class="admin-main">
       <header class="admin-topbar">
-        <div class="admin-topbar-left"><button class="admin-mobile-toggle" id="admin-sidebar-toggle" type="button" aria-label="Abrir navegação" aria-controls="admin-sidebar" aria-expanded="false">☰</button><span class="admin-crumb">Mapleads / Admin</span><span aria-hidden="true">/</span><strong id="admin-page-title" class="admin-page-title" tabindex="-1">Overview operacional</strong></div>
+        <div class="admin-topbar-left"><button class="admin-mobile-toggle" id="admin-sidebar-toggle" type="button" aria-label="Abrir navegação" aria-controls="admin-sidebar" aria-expanded="false">☰</button><span class="admin-crumb">Mapleads / Admin</span><span aria-hidden="true">/</span><span id="admin-route-title" class="admin-route-title">Overview operacional</span></div>
         <div class="admin-context"><span class="admin-dot" aria-hidden="true"></span><strong>Admin session</strong><span>Dados em tempo real</span></div>
       </header>
       <div class="admin-content">
-        <div class="admin-page-header"><div><p class="admin-eyebrow">Operational Signal Room</p><h1 class="admin-page-title">Controlo operacional</h1><p class="admin-page-sub">Decisões administrativas baseadas apenas nos contratos ativos do Mapleads.</p></div><button class="admin-button" id="admin-refresh" type="button">Atualizar dados</button></div>
+        <div class="admin-page-header"><div><p class="admin-eyebrow">Operational Signal Room</p><h1 id="admin-page-title" class="admin-page-title" tabindex="-1">Overview operacional</h1><p class="admin-page-sub">Decisões administrativas baseadas apenas nos contratos ativos do Mapleads.</p></div><button class="admin-button" id="admin-refresh" type="button">Atualizar dados</button></div>
         <div id="admin-status" class="admin-status-region" role="status" aria-live="polite"></div>
         <section class="admin-view" data-view="overview" aria-labelledby="admin-page-title">
           <div id="overview-signals"></div>
@@ -59,6 +59,6 @@
       </form>
     </div>
   </dialog>
-  <script src="/admin/js/admin-api.js"></script><script src="/admin/js/admin-components.js"></script><script src="/admin/js/admin-app.js"></script>
+  <script src="/admin/js/admin-api.js"></script><script src="/admin/js/admin-components.js"></script><script src="/admin/js/admin-presenters.js"></script><script src="/admin/js/admin-dialog.js"></script><script src="/admin/js/admin-route.js"></script><script src="/admin/js/admin-app.js"></script>
 </body>
 </html>
