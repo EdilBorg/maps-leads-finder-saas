@@ -318,6 +318,58 @@ button { cursor: pointer; border: none; background: none; }
   gap: var(--spacing-12);
   margin-bottom: var(--spacing-16);
 }
+.dashboard-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--spacing-8);
+  flex-wrap: wrap;
+  margin-bottom: var(--spacing-16);
+}
+.dashboard-quota { margin-bottom: var(--spacing-16); }
+.dashboard-quota-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--spacing-12);
+  flex-wrap: wrap;
+  margin-bottom: var(--spacing-16);
+}
+.dashboard-quota-header .card-title { margin: 0; }
+.dashboard-plan-name { color: var(--color-paper); }
+.dashboard-quota-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--spacing-12);
+}
+.dashboard-quota-bucket {
+  min-width: 0;
+  padding: var(--spacing-16);
+  border: 1px solid var(--color-graphite);
+  border-radius: var(--radius-inputs);
+  background: var(--surface-elevated);
+}
+.dashboard-quota-bucket h4 {
+  margin: 0 0 var(--spacing-8);
+  color: var(--color-paper);
+  font-size: var(--text-body-sm);
+  font-weight: var(--font-weight-medium);
+}
+.dashboard-quota-bucket dl { margin: 0; }
+.dashboard-quota-bucket dl > div {
+  display: flex;
+  justify-content: space-between;
+  gap: var(--spacing-12);
+  padding: var(--spacing-4) 0;
+}
+.dashboard-quota-bucket dt { color: var(--color-fog); }
+.dashboard-quota-bucket dd { margin: 0; color: var(--color-mist); font-variant-numeric: tabular-nums; }
+.dashboard-quota-bucket .card-muted { margin: var(--spacing-8) 0 0; }
+.dashboard-quota-error { margin-top: var(--spacing-8); }
+.dashboard-quota-error p { margin: 0; }
+.dashboard-quota-error button { margin-top: var(--spacing-8); }
+@media (max-width: 640px) {
+  .dashboard-quota-grid { grid-template-columns: 1fr; }
+}
 @media (max-width: 720px) {
   .stats-row { grid-template-columns: 1fr; }
 }
@@ -350,6 +402,11 @@ button { cursor: pointer; border: none; background: none; }
 .table-wrap-dashboard .table-dashboard {
   min-width: 720px;
 }
+.dashboard-open-search,
+.history-open-search {
+  white-space: nowrap;
+}
+.history-open-search { margin-right: var(--spacing-8); }
 
 .data {
   width: 100%;

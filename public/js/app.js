@@ -203,10 +203,7 @@
 
   function showView(view) {
     $$('.view').forEach((el) => el.classList.toggle('active', el.id === 'view-' + view));
-    $$('.nav-item').forEach((el) => {
-      const dv = el.getAttribute('data-view');
-      if (dv) el.classList.toggle('active', dv === view);
-    });
+    window.MapleadsNavigationState.setCurrentNavigation($$('.nav-item[data-view]'), view);
     const t = $('#topbar-title');
     if (t) t.textContent = titles[view] || 'Maps Leads Finder';
     closeMobileSidebar();
@@ -215,7 +212,10 @@
     if (typeof showActivityForm === 'function') showActivityForm(false);
     if (typeof showAppointmentForm === 'function') showAppointmentForm(false);
     if (view === 'results') renderResultsState();
-    if (view === 'dashboard') loadDashboard();
+    if (view === 'dashboard') {
+      loadDashboard();
+      loadDashboardQuota();
+    }
     if (view === 'history') {
       historyPage = 1;
       loadHistory();
@@ -973,6 +973,8 @@
     const options = opts || {};
     const body = $('#history-body');
     if (!body) return;
+    const historyStatus = $('#history-status');
+    if (historyStatus) historyStatus.textContent = 'A carregar o histórico.';
     const requestId = ++historyRequestSeq;
     const page = historyPage < 1 ? 1 : historyPage;
     historyPage = page;
@@ -986,6 +988,7 @@
         const td = document.createElement('td');
         td.colSpan = 7;
         td.textContent = res.status === 401 ? 'Inicia sessão para ver o histórico.' : 'Não foi possível carregar o histórico.';
+        if (historyStatus) historyStatus.textContent = td.textContent;
         tr.appendChild(td);
         body.appendChild(tr);
         renderHistoryPagination(false);
@@ -999,6 +1002,7 @@
         const td = document.createElement('td');
         td.colSpan = 7;
         td.textContent = page === 1 ? 'Ainda não há pesquisas.' : 'Não há mais pesquisas nesta página.';
+        if (historyStatus) historyStatus.textContent = td.textContent;
         tr.appendChild(td);
         body.appendChild(tr);
         renderHistoryPagination(false);
@@ -1013,6 +1017,7 @@
         cb.type = 'checkbox';
         cb.className = 'history-check';
         cb.value = item.id || '';
+        cb.setAttribute('aria-label', 'Seleccionar pesquisa: ' + [item.query, item.location].filter(Boolean).join(', '));
         cb.checked = selectedHistoryIds.has(String(item.id));
         cb.addEventListener('click', (e) => e.stopPropagation());
         cb.addEventListener('change', () => {
@@ -1023,8 +1028,6 @@
         });
         tdCheck.appendChild(cb);
         tr.appendChild(tdCheck);
-        tr.style.cursor = 'pointer';
-        tr.addEventListener('click', () => openSearch(item.id));
         [item.query, item.location, item.resultsCount != null ? item.resultsCount : '—', item.status, formatDate(item.createdAt)].forEach((val, idx) => {
           const td = document.createElement('td');
           if (idx === 3) {
@@ -1038,27 +1041,34 @@
           tr.appendChild(td);
         });
         const tdAct = document.createElement('td');
+        const openBtn = window.MapleadsNavigationState.createSearchOpenButton(
+          document, item, openSearch, 'btn btn-ghost btn-sm history-open-search'
+        );
         const delBtn = document.createElement('button');
         delBtn.type = 'button';
         delBtn.className = 'btn btn-danger btn-sm';
         delBtn.textContent = 'Eliminar';
+        delBtn.setAttribute('aria-label', 'Eliminar pesquisa: ' + [item.query, item.location].filter(Boolean).join(', '));
         delBtn.addEventListener('click', (e) => {
           e.stopPropagation();
           deleteOneSearch(item.id, item.query || item.location || item.id);
         });
+        tdAct.appendChild(openBtn);
         tdAct.appendChild(delBtn);
         tr.appendChild(tdAct);
         body.appendChild(tr);
       });
       updateHistorySelectionUi();
+      if (historyStatus) historyStatus.textContent = items.length + ' pesquisas carregadas.';
       renderHistoryPagination(hasNext);
       if (options.scrollToTop) scrollActiveViewToTop();
     } catch (_) {
       if (requestId !== historyRequestSeq) return;
       const tr = document.createElement('tr');
       const td = document.createElement('td');
-      td.colSpan = 5;
+      td.colSpan = 7;
       td.textContent = 'Não foi possível carregar o histórico.';
+      if (historyStatus) historyStatus.textContent = td.textContent;
       tr.appendChild(td);
       body.appendChild(tr);
       renderHistoryPagination(false);
@@ -2814,7 +2824,76 @@
   let dashboardInFlight = null;
   let dashboardInFlightSeq = 0;
   let dashboardSeq = 0;
+  let dashboardQuotaRequestSeq = 0;
   const DASHBOARD_TTL_MS = 10000;
+
+  function quotaText(value) {
+    return value == null ? '—' : String(value);
+  }
+
+  function renderDashboardQuota(view) {
+    const loading = $('#dashboard-quota-loading');
+    const error = $('#dashboard-quota-error');
+    const content = $('#dashboard-quota-content');
+    const summary = $('#dashboard-quota-summary');
+    if (summary) summary.setAttribute('aria-busy', 'false');
+    if (loading) loading.hidden = true;
+    if (error) error.hidden = true;
+    if (content) content.hidden = false;
+
+    const plan = $('#dashboard-plan-name');
+    if (plan) plan.textContent = quotaText(view.planName);
+
+    const free = view.free;
+    $('#dashboard-free-limit').textContent = quotaText(free.limit);
+    $('#dashboard-free-used').textContent = quotaText(free.used);
+    $('#dashboard-free-reserved').textContent = quotaText(free.reserved);
+    $('#dashboard-free-available').textContent = quotaText(free.available);
+    const freeNote = $('#dashboard-free-note');
+    if (freeNote) {
+      freeNote.hidden = free.granted !== false;
+      freeNote.textContent = 'Esta conta não recebeu a oferta Free.';
+    }
+
+    const pro = view.pro;
+    $('#dashboard-pro-limit').textContent = pro ? quotaText(pro.limit) : '—';
+    $('#dashboard-pro-used').textContent = pro ? quotaText(pro.used) : '—';
+    $('#dashboard-pro-reserved').textContent = pro ? quotaText(pro.reserved) : '—';
+    $('#dashboard-pro-available').textContent = pro ? quotaText(pro.available) : '—';
+    const proNote = $('#dashboard-pro-note');
+    if (proNote) {
+      proNote.hidden = !!(pro && pro.active);
+      proNote.textContent = pro ? 'Não existe um ciclo Pro activo.' : 'Sem subscrição Pro activa.';
+    }
+  }
+
+  async function loadDashboardQuota() {
+    const requestSeq = ++dashboardQuotaRequestSeq;
+    const loading = $('#dashboard-quota-loading');
+    const error = $('#dashboard-quota-error');
+    const content = $('#dashboard-quota-content');
+    const summary = $('#dashboard-quota-summary');
+    if (summary) summary.setAttribute('aria-busy', 'true');
+    if (loading) loading.hidden = false;
+    if (error) error.hidden = true;
+    if (content) content.hidden = true;
+
+    try {
+      const res = await api('/api/billing/quota');
+      if (requestSeq !== dashboardQuotaRequestSeq) return;
+      const state = window.MapleadsDashboardQuota.readDashboardQuotaResponse(res);
+      if (state.status !== 'ready') throw new Error(state.message || 'Não foi possível carregar a utilização.');
+      renderDashboardQuota(state.view);
+    } catch (err) {
+      if (requestSeq !== dashboardQuotaRequestSeq) return;
+      if (summary) summary.setAttribute('aria-busy', 'false');
+      if (loading) loading.hidden = true;
+      if (content) content.hidden = true;
+      const message = $('#dashboard-quota-error-message');
+      if (message) message.textContent = err && err.message ? err.message : 'Não foi possível carregar a utilização.';
+      if (error) error.hidden = false;
+    }
+  }
 
   function invalidateDashboardCache() {
     dashboardCache = null;
@@ -2830,6 +2909,7 @@
     if (!recent.length) {
       const p = document.createElement('p');
       p.className = 'empty-hint';
+      p.setAttribute('role', 'status');
       p.textContent = 'Ainda não existem pesquisas.';
       box.appendChild(p);
       return;
@@ -2838,14 +2918,13 @@
     wrap.className = 'table-wrap table-wrap-dashboard';
     const table = document.createElement('table');
     table.className = 'data table-dashboard';
+    table.setAttribute('aria-label', 'Pesquisas recentes');
     const thead = document.createElement('thead');
-    thead.innerHTML = '<tr><th>Categoria</th><th>Localização</th><th>Resultados</th><th>Estado</th><th>Data</th></tr>';
+    thead.innerHTML = '<tr><th>Categoria</th><th>Localização</th><th>Resultados</th><th>Estado</th><th>Data</th><th>Ação</th></tr>';
     table.appendChild(thead);
     const tbody = document.createElement('tbody');
     recent.forEach((item) => {
       const tr = document.createElement('tr');
-      tr.style.cursor = 'pointer';
-      tr.addEventListener('click', () => openSearch(item.id));
       [item.query, item.location, item.resultsCount != null ? item.resultsCount : '—', item.status, formatDate(item.createdAt)].forEach((val, idx) => {
         const td = document.createElement('td');
         if (idx === 3) {
@@ -2858,6 +2937,12 @@
         }
         tr.appendChild(td);
       });
+      const actionCell = document.createElement('td');
+      const openButton = window.MapleadsNavigationState.createSearchOpenButton(
+        document, item, openSearch, 'btn btn-ghost btn-sm dashboard-open-search'
+      );
+      actionCell.appendChild(openButton);
+      tr.appendChild(actionCell);
       tbody.appendChild(tr);
     });
     table.appendChild(tbody);
@@ -2873,6 +2958,7 @@
     const empty = document.createElement('p');
     empty.className = 'empty-hint';
     empty.id = 'dashboard-recent-empty';
+    empty.setAttribute('role', 'alert');
     if (res && res.status === 401) {
       empty.textContent = 'Inicia sessão para ver a atividade da conta.';
     } else if (res && res.status === 403) {
@@ -2912,6 +2998,8 @@
       const loading = document.createElement('p');
       loading.className = 'empty-hint';
       loading.id = 'dashboard-recent-loading';
+      loading.setAttribute('role', 'status');
+      loading.setAttribute('aria-live', 'polite');
       loading.textContent = 'A carregar dashboard…';
       box.appendChild(loading);
     }
@@ -2930,7 +3018,7 @@
       } catch (_) {
         if (requestSeq !== dashboardSeq) return;
         dashboardCache = null;
-        box.textContent = 'Não foi possível carregar o dashboard.';
+        box.innerHTML = '<p class="empty-hint" role="alert">Não foi possível carregar o dashboard.</p>';
       } finally {
         if (dashboardInFlightSeq === requestSeq) {
           dashboardInFlight = null;
@@ -2942,6 +3030,9 @@
     dashboardInFlightSeq = requestSeq;
     return promise;
   }
+
+  const dashboardQuotaRetry = $('#dashboard-quota-retry');
+  window.MapleadsBillingViewState.bindRetry(dashboardQuotaRetry, loadDashboardQuota);
 
   let settingsInFlight = null;
 
@@ -2978,7 +3069,7 @@
   }
 
   function initNav() {
-    $$('.nav-item').forEach((el) => {
+    $$('[data-view]').forEach((el) => {
       el.addEventListener('click', (e) => {
         e.preventDefault();
         const v = el.getAttribute('data-view');
@@ -3242,6 +3333,15 @@
     const pays = document.getElementById('plans-payments-panel');
     const chip = document.getElementById('billing-status-chip');
 
+    if (currentPanel) {
+      currentPanel.setAttribute('aria-busy', 'true');
+      currentPanel.innerHTML = '<p class="muted" role="status">A carregar a subscrição e utilização…</p>';
+    }
+    if (pays) {
+      pays.setAttribute('aria-busy', 'true');
+      pays.innerHTML = '<p class="muted" role="status">A carregar pagamentos…</p>';
+    }
+
     function esc(s) {
       return escapeHtmlPlans(s == null ? '' : String(s));
     }
@@ -3287,31 +3387,53 @@
       api('/api/billing/payment-methods').catch(function () { return { ok: false, data: null }; }),
     ]);
 
-    const data = (qRes && qRes.data) || {};
-    const plans = ((pRes && pRes.data && pRes.data.plans) || []);
+    const billingState = window.MapleadsBillingViewState.buildBillingState({
+      quota: qRes,
+      plans: pRes,
+      payments: payRes,
+      methods: methRes,
+    });
+    const quotaOk = window.MapleadsBillingViewState.hasData(billingState.quota);
+    const plansOk = window.MapleadsBillingViewState.hasData(billingState.plans);
+    const paymentsOk = window.MapleadsBillingViewState.hasData(billingState.payments);
+    const methodsOk = window.MapleadsBillingViewState.hasData(billingState.methods);
+    const data = quotaOk ? billingState.quota.data : {};
+    const plans = plansOk ? billingState.plans.data : [];
     const proPlan = plans.find(function (plan) {
       return String(plan && plan.name || '').trim().toLowerCase() === 'pro';
     }) || null;
+    const proPlanPrice = plansOk
+      ? fmtMoney(proPlan && proPlan.priceCents, proPlan && proPlan.currency)
+      : null;
     const current = data.currentPlan || null;
     const usage = data.usage || {};
     const sub = data.subscription || null;
     const trial = data.trial || {};
     const active = !!(sub && sub.status === 'active');
-    const planName = (current && current.name) || (sub && sub.planName) || (active ? 'Pro' : 'Trial');
+    const planName = (current && current.name) || (sub && sub.planName) || (current ? 'Trial' : '—');
     const startsAt = (current && current.startsAt) || (sub && sub.startsAt) || null;
     const endsAt = (current && current.endsAt) || (sub && (sub.endsAt || sub.nextRenewalAt)) || null;
-    const searchesUsed = Number(usage.searchesUsed) || 0;
-    const searchesLimit = Number(usage.searchesLimit) || 0;
-    const searchesRemaining = Number(usage.searchesAvailable) || 0;
-    const searchPct = searchesLimit > 0 ? Math.min(100, Math.round((searchesUsed / searchesLimit) * 100)) : 0;
+    const quotaNumber = function (value) {
+      if (value == null || value === '' || !Number.isFinite(Number(value))) return null;
+      return Number(value);
+    };
+    const searchesUsed = quotaOk ? quotaNumber(usage.searchesUsed) : null;
+    const searchesReserved = quotaOk ? quotaNumber(usage.searchesReserved) : null;
+    const searchesLimit = quotaOk ? quotaNumber(usage.searchesLimit) : null;
+    const searchesRemaining = quotaOk ? quotaNumber(usage.searchesAvailable) : null;
+    const searchPct = searchesLimit > 0 && searchesUsed != null
+      ? Math.min(100, Math.round((searchesUsed / searchesLimit) * 100))
+      : null;
     const left = daysLeft(endsAt);
 
-    let statusLabel = 'Trial';
+    let statusLabel = quotaOk && current ? 'Trial' : 'Indisponível';
     let chipClass = '';
-    if (active) {
+    if (!quotaOk || !current) {
+      chipClass = 'is-warn';
+    } else if (active) {
       statusLabel = 'Pro activo';
       chipClass = 'is-active';
-    } else if (trial && !trial.granted) {
+    } else if (trial && trial.granted === false) {
       statusLabel = 'Sem oferta Free';
       chipClass = 'is-danger';
     } else if (trial && trial.searchesRemaining === 0 && !trial.inProgress) {
@@ -3337,6 +3459,11 @@
 
     if (currentPanel) {
       let html = '';
+      if (!quotaOk) {
+        html += '<div class="billing-card" role="alert"><h3>Utilização indisponível</h3>' +
+          '<p class="muted">Não foi possível carregar os dados da subscrição e das quotas. Tenta novamente.</p>' +
+          '<button type="button" class="btn btn-ghost btn-sm" id="billing-quota-retry">Tentar novamente</button></div>';
+      } else {
       html += '<div class="billing-card">';
       html += '<h3>Resumo</h3>';
       html += '<div class="billing-meta">';
@@ -3350,10 +3477,11 @@
       html += '</div>';
       html += '<div style="margin-top:1.1rem">';
       html += '<div class="label" style="font-size:.72rem;text-transform:uppercase;letter-spacing:.04em;color:var(--muted,#94a3b8)">Pesquisas utilizadas</div>';
-      html += '<div style="font-size:1.35rem;font-weight:700;margin-top:.2rem">' + esc(searchesUsed) + ' <span class="muted" style="font-size:1rem;font-weight:500">/ ' + esc(searchesLimit) + '</span></div>';
-      html += '<div class="billing-usage-bar"><span style="width:' + searchPct + '%"></span></div>';
-      html += '<div class="muted" style="font-size:.85rem">' + esc(searchesRemaining) + ' pesquisas restantes · ' + esc(searchPct) + '% utilizado</div>';
-      if (!active && !trial.granted) {
+      html += '<div style="font-size:1.35rem;font-weight:700;margin-top:.2rem">' + esc(searchesUsed == null ? '—' : searchesUsed) + ' <span class="muted" style="font-size:1rem;font-weight:500">/ ' + esc(searchesLimit == null ? '—' : searchesLimit) + '</span></div>';
+      if (searchPct != null) html += '<div class="billing-usage-bar"><span style="width:' + searchPct + '%"></span></div>';
+      html += '<div class="muted" style="font-size:.85rem">' + esc(searchesRemaining == null ? '—' : searchesRemaining) + ' pesquisas restantes' + (searchPct == null ? '' : ' · ' + esc(searchPct) + '% utilizado') + '</div>';
+      html += '<div class="muted" style="font-size:.85rem">' + esc(searchesReserved == null ? '—' : searchesReserved) + ' pesquisas reservadas (em curso)</div>';
+      if (!active && trial.granted === false) {
         html += '<div class="muted" style="font-size:.8rem;margin-top:.35rem">Esta conta foi criada antes da oferta Free e não recebeu as 5 pesquisas.</div>';
       }
       if (active && trial.granted && Number(trial.searchesRemaining) > 0) {
@@ -3367,10 +3495,20 @@
       }
       html += '<div class="muted" style="font-size:.8rem;margin-top:.35rem">Pedidos até 300 resultados consomem 1 pesquisa; pedidos acima de 300 até 500 consomem 2.</div>';
       html += '</div></div>';
+      }
 
       html += '<div class="billing-card billing-card-pro">';
       html += '<div style="font-size:.75rem;font-weight:700;letter-spacing:.08em">PRO</div>';
-      html += '<div class="billing-pro-price">' + esc(fmtMoney(proPlan && proPlan.priceCents, proPlan && proPlan.currency)) + ' <span>/ 30 dias</span></div>';
+      if (plansOk) {
+        html += '<div class="billing-pro-price">' + esc(proPlanPrice) + ' <span>/ 30 dias</span></div>';
+      } else {
+        html += '<p class="muted" role="alert">Não foi possível carregar o preço do plano Pro.</p>' +
+          '<button type="button" class="btn btn-ghost btn-sm" id="billing-plans-retry">Tentar novamente</button>';
+      }
+      if (!methodsOk) {
+        html += '<div role="alert"><p class="muted">Não foi possível carregar as formas de pagamento.</p>' +
+          '<button type="button" class="btn btn-ghost btn-sm" id="billing-methods-retry">Tentar novamente</button></div>';
+      }
       html += '<ul class="billing-benefits">';
       html += '<li>30 pesquisas por ciclo de 30 dias</li>';
       html += '<li>Até 300 resultados por pesquisa: 1 pesquisa</li>';
@@ -3381,18 +3519,25 @@
 
       currentPanel.innerHTML = html;
       currentPanel.className = 'billing-grid';
+      currentPanel.setAttribute('aria-busy', 'false');
       const openBtn = document.getElementById('btn-open-subscribe-modal');
       if (openBtn) openBtn.addEventListener('click', function () { openSubscribeModal(); });
+      const retryQuota = document.getElementById('billing-quota-retry');
+      window.MapleadsBillingViewState.bindRetry(retryQuota, function () { loadPlansQuotaView(); });
+      const retryPlans = document.getElementById('billing-plans-retry');
+      window.MapleadsBillingViewState.bindRetry(retryPlans, function () { loadPlansQuotaView(); });
+      const retryMethods = document.getElementById('billing-methods-retry');
+      window.MapleadsBillingViewState.bindRetry(retryMethods, function () { loadPlansQuotaView(); });
     }
 
-    window.__billingPlansCache = plans;
-    window.__billingMethodsCache = ((methRes && methRes.data && methRes.data.methods) || []);
-    window.__billingGatewayOk = !!(methRes && methRes.data && methRes.data.gatewayConfigured);
+    window.__billingPlansCache = plansOk ? plans : [];
+    window.__billingMethodsCache = methodsOk ? billingState.methods.data : [];
+    window.__billingGatewayOk = methodsOk ? !!billingState.methods.payload.gatewayConfigured : false;
 
     if (pays) {
-      const payments = ((payRes && payRes.data && payRes.data.payments) || []);
+      const payments = paymentsOk ? billingState.payments.data : [];
       pays.innerHTML = '<h3 style="margin:0 0 .5rem;font-size:1rem">Histórico de pagamentos</h3>' +
-        (payments.length ? payments.map(function (p) {
+        (billingState.payments.status === 'available' ? payments.map(function (p) {
           const demoBadge = p.isDemo ? '<span class="billing-badge-demo">DEMO</span>' : '';
           return '<div class="billing-history-row">' +
             '<div><strong>' + esc(p.planName || 'Pro') + '</strong>' + demoBadge +
@@ -3402,7 +3547,13 @@
             '</div></div>' +
             '<div style="text-align:right"><div>' + esc(fmtMoney(p.amountCents, p.currency)) + '</div>' +
             '<div class="muted" style="font-size:.82rem">' + esc(paymentStatusPt(p.status)) + '</div></div></div>';
-        }).join('') : '<p class="muted" style="margin:.5rem 0 0">Ainda não existem pagamentos. Quando assinares o Pro, o histórico aparece aqui.</p>');
+        }).join('') : billingState.payments.status === 'empty'
+          ? '<p class="muted" style="margin:.5rem 0 0">Ainda não existem pagamentos. Quando assinares o Pro, o histórico aparece aqui.</p>' :
+          '<div role="alert"><p class="muted" style="margin:.5rem 0 0">Erro ao carregar pagamentos. Tenta novamente.</p>' +
+          '<button type="button" class="btn btn-ghost btn-sm" id="billing-payments-retry">Tentar novamente</button></div>');
+      pays.setAttribute('aria-busy', 'false');
+      const retryPayments = document.getElementById('billing-payments-retry');
+      window.MapleadsBillingViewState.bindRetry(retryPayments, function () { loadPlansQuotaView(); });
     }
 
     try { handleBillingReturn(); } catch (_) {}
