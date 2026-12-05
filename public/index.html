@@ -53,11 +53,51 @@
         <section class="view active" id="view-dashboard" aria-label="Dashboard">
           <h2 class="page-heading">Dashboard</h2>
           <p class="page-sub">Resumo da tua atividade</p>
+          <div class="dashboard-actions">
+            <button type="button" class="btn btn-primary" id="dashboard-new-search" data-view="search">Nova pesquisa</button>
+            <button type="button" class="btn btn-secondary" id="dashboard-open-history" data-view="history">Ver histórico</button>
+            <button type="button" class="btn btn-ghost" id="dashboard-open-plans" data-view="plans">Ver subscrição</button>
+          </div>
           <div class="stats-row">
             <div class="stat-card"><div class="stat-label">Pesquisas</div><div class="stat-value" id="stat-searches">—</div></div>
             <div class="stat-card"><div class="stat-label">Resultados</div><div class="stat-value" id="stat-results">—</div></div>
             <div class="stat-card"><div class="stat-label">Leads guardados</div><div class="stat-value" id="stat-leads">—</div></div>
           </div>
+          <section class="card dashboard-quota" id="dashboard-quota-summary" aria-labelledby="dashboard-quota-title" aria-busy="true">
+            <div class="dashboard-quota-header">
+              <h3 class="card-title" id="dashboard-quota-title">Plano e utilização</h3>
+              <strong id="dashboard-plan-name" class="dashboard-plan-name">A carregar…</strong>
+            </div>
+            <p id="dashboard-quota-loading" class="empty-hint" role="status" aria-live="polite">A carregar a utilização…</p>
+            <div id="dashboard-quota-error" class="dashboard-quota-error" role="alert" hidden>
+              <p class="empty-hint" id="dashboard-quota-error-message"></p>
+              <button type="button" class="btn btn-ghost btn-sm" id="dashboard-quota-retry">Tentar novamente</button>
+            </div>
+            <div id="dashboard-quota-content" hidden>
+              <div class="dashboard-quota-grid">
+                <section class="dashboard-quota-bucket" aria-labelledby="dashboard-free-title">
+                  <h4 id="dashboard-free-title">Quota Free</h4>
+                  <dl>
+                    <div><dt>Limite total</dt><dd id="dashboard-free-limit">—</dd></div>
+                    <div><dt>Usadas</dt><dd id="dashboard-free-used">—</dd></div>
+                    <div><dt>Reservadas (pesquisas em curso)</dt><dd id="dashboard-free-reserved">—</dd></div>
+                    <div><dt>Disponíveis</dt><dd id="dashboard-free-available">—</dd></div>
+                  </dl>
+                  <p id="dashboard-free-note" class="card-muted" hidden></p>
+                </section>
+                <section class="dashboard-quota-bucket" aria-labelledby="dashboard-pro-title">
+                  <h4 id="dashboard-pro-title">Quota Pro</h4>
+                  <dl>
+                    <div><dt>Limite do ciclo</dt><dd id="dashboard-pro-limit">—</dd></div>
+                    <div><dt>Usadas</dt><dd id="dashboard-pro-used">—</dd></div>
+                    <div><dt>Reservadas (pesquisas em curso)</dt><dd id="dashboard-pro-reserved">—</dd></div>
+                    <div><dt>Disponíveis</dt><dd id="dashboard-pro-available">—</dd></div>
+                  </dl>
+                  <p id="dashboard-pro-note" class="card-muted" hidden></p>
+                </section>
+              </div>
+            </div>
+          </section>
           <div class="card">
             <h3 class="card-title">Pesquisas recentes</h3>
             <div id="dashboard-recent"><p class="empty-hint" id="dashboard-recent-empty">Inicia sessão para ver a atividade da conta.</p></div>
@@ -149,7 +189,8 @@
           </div>
           <div class="card">
             <div class="table-wrap table-wrap-history">
-              <table class="data">
+              <p id="history-status" class="visually-hidden" role="status" aria-live="polite"></p>
+              <table class="data" aria-label="Histórico de pesquisas">
                 <thead>
                   <tr>
                     <th class="col-check"></th>
@@ -445,11 +486,11 @@
             <div id="billing-status-chip" class="billing-status-chip muted">—</div>
           </header>
           <div id="billing-return-banner" class="card billing-banner" hidden></div>
-          <div id="plans-current-panel" class="billing-grid">
-            <p class="muted">A carregar…</p>
+          <div id="plans-current-panel" class="billing-grid" aria-live="polite" aria-busy="true">
+            <p class="muted" role="status">A carregar a subscrição e utilização…</p>
           </div>
-          <div id="plans-payments-panel" class="card billing-history-card">
-            <p class="muted">Histórico de pagamentos</p>
+          <div id="plans-payments-panel" class="card billing-history-card" aria-live="polite" aria-busy="true">
+            <p class="muted" role="status">A carregar pagamentos…</p>
           </div>
           <div id="plans-usage-panel" hidden></div>
           <div id="plans-list-panel" hidden></div>
@@ -511,6 +552,7 @@
       </div>
     </div>
   </div>
+  <script src="/js/dashboardQuota.js"></script>
   <script src="/js/app.js"></script>
 </body>
 </html>
