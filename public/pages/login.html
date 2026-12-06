@@ -38,15 +38,19 @@
     </div>
   </div>
   <script>
+  function getPostLoginPath(user) {
+    return user?.role === 'admin' ? '/admin' : '/';
+  }
+  async function getAuthenticatedUser() {
+    const res = await fetch('/api/auth/me', { credentials: 'same-origin' });
+    if (!res.ok) return null;
+    const data = await res.json().catch(() => ({}));
+    return data && data.user && typeof data.user === 'object' ? data.user : null;
+  }
   (async function redirectIfAuthed() {
     try {
-      const res = await fetch('/api/auth/me', { credentials: 'same-origin' });
-      if (res.ok) {
-        const data = await res.json().catch(() => ({}));
-        if (data && data.user) {
-          window.location.replace('/');
-        }
-      }
+      const user = await getAuthenticatedUser();
+      if (user) window.location.replace(getPostLoginPath(user));
     } catch (_) {}
   })();
   async function getCsrf() {
@@ -81,22 +85,36 @@
     const btn = document.getElementById('btn');
     btn.disabled = true;
     const email = document.getElementById('email').value.trim();
-    const { res, data } = await postJson('/api/auth/login', {
-      email,
-      password: document.getElementById('password').value,
-    });
-    btn.disabled = false;
-    if (!res.ok) {
-      if (data.code === 'EMAIL_NOT_VERIFIED') {
-        try { sessionStorage.setItem('mlf_pending_email', email); } catch (_) {}
-        pending.hidden = false;
+    try {
+      const { res, data } = await postJson('/api/auth/login', {
+        email,
+        password: document.getElementById('password').value,
+      });
+      if (!res.ok) {
+        if (data.code === 'EMAIL_NOT_VERIFIED') {
+          try { sessionStorage.setItem('mlf_pending_email', email); } catch (_) {}
+          pending.hidden = false;
+          return;
+        }
+        err.textContent = data.error || 'Falha no login.';
+        err.classList.add('visible');
         return;
       }
-      err.textContent = data.error || 'Falha no login.';
+      const user = data && data.user && typeof data.user === 'object'
+        ? data.user
+        : await getAuthenticatedUser();
+      if (!user) {
+        err.textContent = 'Não foi possível confirmar a sessão. Tente novamente.';
+        err.classList.add('visible');
+        return;
+      }
+      window.location.href = getPostLoginPath(user);
+    } catch (_) {
+      err.textContent = 'Erro de rede. Tente novamente.';
       err.classList.add('visible');
-      return;
+    } finally {
+      btn.disabled = false;
     }
-    window.location.href = '/';
   });
 
   document.getElementById('resend').addEventListener('click', async () => {
